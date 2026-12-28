@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Fresh installs from PyPI failed with `ModuleNotFoundError: No module named 'mcp.server.fastmcp'`** — the `mcp[cli]` dependency was unbounded, so pip resolved SDK 2.0.0, which removed `mcp.server.fastmcp`. Capped at `<2` until the server migrates to the 2.x `MCPServer` API (#9)
+
 ## [0.22.0] - 2026-03-23
 
 ### Fixed
