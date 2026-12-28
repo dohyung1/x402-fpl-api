@@ -9,8 +9,9 @@ Returns a structured comparison with a verdict recommending the best pick.
 """
 
 import asyncio
+from statistics import pstdev
 
-from app.algorithms import POSITION_MAP
+from app.algorithms import POSITION_MAP, selectable
 from app.algorithms.captain import (
     _build_fixture_map,
     _score_player,
@@ -110,7 +111,7 @@ def _build_upcoming_fixtures(
 ) -> list[dict]:
     """Build a list of upcoming fixtures with FDR for the next N gameweeks."""
     upcoming = []
-    for gw in range(next_gw, next_gw + gameweeks_ahead):
+    for gw in range(next_gw, min(39, next_gw + gameweeks_ahead)):
         fixture_map = _build_fixture_map(fixtures, gw, teams_by_id=teams_by_id)
         gw_fixtures = fixture_map.get(team_id, [])
         if not gw_fixtures:
@@ -142,6 +143,11 @@ def _build_verdict(profiles: list[dict]) -> str:
     if not profiles:
         return "No players to compare."
 
+    profiles = [p for p in profiles if p.get("eligible_next_gw", True)]
+    if not profiles:
+        return "No eligible pick for the next gameweek."
+    if len(profiles) == 1:
+        return f"{profiles[0]['name']} is the only eligible pick for the next gameweek."
     best = max(profiles, key=lambda p: p["captain_score"])
     name = best["name"]
 
@@ -236,6 +242,8 @@ async def compare_players(
             errors.append(f"No match found for '{name}'.")
         else:
             player, match_tier = result
+            if any(existing["id"] == player["id"] for _, existing, _ in matched):
+                errors.append("Two names matched the same player. Use distinct full names.")
             matched.append((name, player, match_tier))
 
     if errors:
@@ -247,6 +255,7 @@ async def compare_players(
 
     # Fetch element-summaries in parallel for home/away form
     summaries = await asyncio.gather(*(get_player_summary(player["id"]) for _, player, _ in matched))
+    histories = {p["id"]: summary.get("history", []) for (_, p, _), summary in zip(matched, summaries)}
     home_away_by_id = {
         player["id"]: _calc_home_away_form(summary) for (_, player, _), summary in zip(matched, summaries)
     }
@@ -295,18 +304,12 @@ async def compare_players(
         # Value score
         value_score = round(total_points / cost, 2) if cost > 0 else 0.0
 
-        # Consistency scoring — based on points variance
-        # A player who scores 5,5,5,5 is more consistent than 0,0,0,20
-        # Lower variance = more reliable captain/pick
-        starts = player.get("starts", 0)
-        if starts > 0 and total_points > 0:
-            # Approximate variance from bonus distribution and form stability
-            # FPL doesn't give per-GW points in bootstrap, so we estimate:
-            # High form relative to PPG = consistent recent performance
-            form_ppg_ratio = form / ppg if ppg > 0 else 0
-            consistency_score = round(min(10.0, form_ppg_ratio * ppg), 1)
-        else:
-            consistency_score = 0.0
+        points = [
+            row["total_points"]
+            for row in histories[player["id"]]
+            if row.get("minutes", 0) > 0 and "total_points" in row
+        ][-10:]
+        dispersion = round(pstdev(points), 2) if len(points) >= 3 else None
 
         # Upcoming fixtures
         upcoming = _build_upcoming_fixtures(
@@ -348,7 +351,9 @@ async def compare_players(
                 "ict_index": ict,
                 "captain_score": captain_score,
                 "value_score": value_score,
-                "consistency_score": consistency_score,
+                "points_stddev_last_10_appearances": dispersion,
+                "appearance_sample": len(points),
+                "eligible_next_gw": bool(player_fixtures and selectable(player)),
                 "net_transfers_this_gw": net_transfers,
                 "transfer_pressure": (
                     "Rising" if net_transfers > 50_000 else "Falling" if net_transfers < -50_000 else "Stable"
