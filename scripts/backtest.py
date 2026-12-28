@@ -16,7 +16,6 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 # Allow running from project root: `python scripts/backtest.py`
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -26,70 +25,9 @@ from app.algorithms.captain import (  # noqa: E402
     POSITION_MAP,
     WEIGHTS,
     _build_fixture_map,
-    _score_player,
+    rank_captains,
 )
-from app.fpl_client import get_bootstrap, get_fixtures, get_live_points  # noqa: E402
-
-# ---------------------------------------------------------------------------
-# Disk cache — avoid hammering the FPL API across repeated backtest runs
-# ---------------------------------------------------------------------------
-CACHE_DIR = PROJECT_ROOT / "data" / "backtest_cache"
-
-
-def _cache_path(key: str) -> Path:
-    return CACHE_DIR / f"{key}.json"
-
-
-def _read_cache(key: str) -> Any | None:
-    path = _cache_path(key)
-    if path.exists():
-        with open(path, "r") as f:
-            return json.load(f)
-    return None
-
-
-def _write_cache(key: str, data: Any) -> None:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(_cache_path(key), "w") as f:
-        json.dump(data, f)
-
-
-async def cached_bootstrap() -> dict:
-    data = _read_cache("bootstrap")
-    if data is not None:
-        return data
-    data = await get_bootstrap()
-    _write_cache("bootstrap", data)
-    return data
-
-
-async def cached_fixtures() -> list:
-    data = _read_cache("fixtures")
-    if data is not None:
-        return data
-    data = await get_fixtures()
-    _write_cache("fixtures", data)
-    return data
-
-
-async def cached_live_points(gw: int) -> dict:
-    key = f"live_gw{gw}"
-    data = _read_cache(key)
-    if data is not None:
-        return data
-    data = await get_live_points(gw)
-    _write_cache(key, data)
-    return data
-
-
-# ---------------------------------------------------------------------------
-# Core backtest logic
-# ---------------------------------------------------------------------------
-
-
-def get_finished_gameweeks(bootstrap: dict) -> list[int]:
-    """Return sorted list of finished gameweek IDs."""
-    return sorted(gw["id"] for gw in bootstrap["events"] if gw["finished"])
+from app.replay import load_replays  # noqa: E402
 
 
 def actual_top_scorers(live_data: dict, bootstrap: dict, n: int = 20) -> list[dict]:
@@ -132,18 +70,10 @@ def run_algorithm_for_gw(bootstrap: dict, fixtures: list, gameweek: int, top_n: 
     Returns ranked list of {id, web_name, team, position, algo_score}.
     """
     teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
-    fixture_map = _build_fixture_map(fixtures, gameweek)
-
-    scored = []
-    for player in bootstrap["elements"]:
-        player_fixtures = fixture_map.get(player["team"])
-        score = _score_player(player, player_fixtures)
-        scored.append((score, player))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
+    fixture_map = _build_fixture_map(fixtures, gameweek, teams_by_id=teams_by_id)
 
     results = []
-    for score, player in scored[:top_n]:
+    for score, player, _ in rank_captains(bootstrap["elements"], fixture_map, top_n):
         team = teams_by_id.get(player["team"], {})
         results.append(
             {
@@ -172,10 +102,7 @@ def find_haaland_id(bootstrap: dict) -> int | None:
 
 
 def compute_feature_correlations(
-    bootstrap: dict,
-    fixtures: list,
-    all_live: dict[int, dict],
-    finished_gws: list[int],
+    replays: dict[int, tuple[dict, dict]],
 ) -> dict[str, float]:
     """
     For each weight factor, compute a simple correlation with actual points.
@@ -185,16 +112,13 @@ def compute_feature_correlations(
     for each GW, rank players by the factor, rank by actual points, and
     measure agreement.
     """
-    players_by_id = {p["id"]: p for p in bootstrap["elements"]}
 
     # Accumulate per-factor rank differences
     factor_rank_diffs: dict[str, list[float]] = {k: [] for k in WEIGHTS}
 
-    for gw in finished_gws:
-        live = all_live.get(gw)
-        if not live:
-            continue
-
+    for gw, (bootstrap, live) in replays.items():
+        players_by_id = {p["id"]: p for p in bootstrap["elements"]}
+        fixtures = bootstrap["fixtures"]
         fixture_map = _build_fixture_map(fixtures, gw)
 
         # Build actual points map (only players who played)
@@ -329,41 +253,11 @@ async def run_backtest(
     gw_end: int | None = None,
     do_suggest_weights: bool = False,
 ) -> dict:
-    print("Fetching bootstrap data...")
-    bootstrap = await cached_bootstrap()
-    print("Fetching fixtures...")
-    fixtures = await cached_fixtures()
-
-    finished = get_finished_gameweeks(bootstrap)
+    replays = await load_replays(gw_start, gw_end)
+    finished = list(replays)
     if not finished:
-        print("No finished gameweeks found.")
-        return {"error": "No finished gameweeks"}
-
-    # Apply gameweek range
-    if gw_start is not None:
-        finished = [gw for gw in finished if gw >= gw_start]
-    if gw_end is not None:
-        finished = [gw for gw in finished if gw <= gw_end]
-
-    if not finished:
-        print("No finished gameweeks in specified range.")
-        return {"error": "No finished gameweeks in range"}
-
-    haaland_id = find_haaland_id(bootstrap)
-    print(f"Backtesting GW{finished[0]}–GW{finished[-1]} ({len(finished)} gameweeks)")
-    if haaland_id:
-        print(f"Haaland baseline player ID: {haaland_id}")
-    print()
-
-    # Fetch all live data
-    all_live: dict[int, dict] = {}
-    for gw in finished:
-        print(f"  Fetching live data for GW{gw}...", end=" ", flush=True)
-        live = await cached_live_points(gw)
-        all_live[gw] = live
-        print("OK")
-
-    print()
+        print("No finished gameweeks with valid predeadline snapshots and outcomes. Skipping.")
+        return {"error": "No eligible gameweeks", "gameweeks_tested": 0}
 
     # Run backtest per gameweek
     gw_results = []
@@ -377,7 +271,9 @@ async def run_backtest(
     haaland_total_points = 0
 
     for gw in finished:
-        live = all_live[gw]
+        bootstrap, live = replays[gw]
+        fixtures = bootstrap["fixtures"]
+        haaland_id = find_haaland_id(bootstrap)
 
         # Actual top scorers
         top_actual = actual_top_scorers(live, bootstrap, n=50)
@@ -492,6 +388,7 @@ async def run_backtest(
     _print_results_table(gw_results, summary)
 
     result = {
+        "season": bootstrap["season"],
         "summary": summary,
         "gameweek_results": gw_results,
         "weights_used": dict(WEIGHTS),
@@ -500,7 +397,7 @@ async def run_backtest(
     # Weight suggestions
     if do_suggest_weights:
         print("\n--- Weight Correlation Analysis ---\n")
-        correlations = compute_feature_correlations(bootstrap, fixtures, all_live, finished)
+        correlations = compute_feature_correlations(replays)
         new_weights = suggest_weights(correlations)
 
         print(f"  {'Factor':<25} {'Correlation':>12} {'Current Wt':>12} {'Suggested Wt':>12}")
@@ -600,7 +497,7 @@ def parse_args() -> argparse.Namespace:
         "--clear-cache",
         action="store_true",
         default=False,
-        help="Clear the backtest API cache before running.",
+        help="Compatibility flag. Replay always bypasses caches.",
     )
     return parser.parse_args()
 
@@ -617,12 +514,6 @@ def parse_gw_range(s: str) -> tuple[int | None, int | None]:
 
 def main() -> None:
     args = parse_args()
-
-    if args.clear_cache and CACHE_DIR.exists():
-        import shutil
-
-        shutil.rmtree(CACHE_DIR)
-        print("Backtest cache cleared.\n")
 
     gw_start = None
     gw_end = None

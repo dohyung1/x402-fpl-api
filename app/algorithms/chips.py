@@ -33,6 +33,7 @@ from app.algorithms.dgw_intel import (
 )
 from app.fpl_client import (
     get_bootstrap,
+    get_chip_windows,
     get_current_gameweek,
     get_fixtures,
     get_next_gameweek,
@@ -44,9 +45,6 @@ logger = logging.getLogger(__name__)
 
 # How many gameweeks ahead to scan for chip opportunities
 SCAN_WINDOW = 10
-
-# All chip codes used by the FPL API
-ALL_CHIPS = {"wildcard", "bboost", "freehit", "3xc"}
 
 CHIP_DISPLAY = {
     "bboost": "Bench Boost",
@@ -353,7 +351,7 @@ def _score_wc_for_gw(
 
 
 def _find_optimal_chip_assignment(
-    chips_remaining: set,
+    windows: dict[str, tuple[int, int]],
     scan_gws: list[int],
     gw_stats: dict,
     bench_players: list,
@@ -368,7 +366,8 @@ def _find_optimal_chip_assignment(
 
     Returns: { chip_code: (best_gw, score, extra_data) }
     """
-    chips = list(chips_remaining)
+    chips_remaining = set(windows)
+    chips = sorted(windows)
     has_wildcard = "wildcard" in chips_remaining
 
     # Step 1: Score each (chip, gw) pair independently first
@@ -377,12 +376,13 @@ def _find_optimal_chip_assignment(
     fh_scores: dict[int, float] = {}
     tc_scores: dict[int, tuple[float, dict | None]] = {}
 
+    playable = {chip: range(start, stop + 1) for chip, (start, stop) in windows.items()}
     for gw in scan_gws:
-        if "bboost" in chips_remaining:
+        if "bboost" in playable and gw in playable["bboost"]:
             bb_scores[gw] = _score_bb_for_gw(gw, gw_stats, bench_players, has_wildcard)
-        if "freehit" in chips_remaining:
+        if "freehit" in playable and gw in playable["freehit"]:
             fh_scores[gw] = _score_fh_for_gw(gw, gw_stats)
-        if "3xc" in chips_remaining:
+        if "3xc" in playable and gw in playable["3xc"]:
             tc_scores[gw] = _score_tc_for_gw(gw, gw_stats, all_players)
 
     # Find preliminary best GWs for BB and FH (for WC combo scoring)
@@ -393,78 +393,42 @@ def _find_optimal_chip_assignment(
     wc_scores: dict[int, float] = {}
     if "wildcard" in chips_remaining:
         for gw in scan_gws:
+            if gw not in playable["wildcard"]:
+                continue
             wc_scores[gw] = _score_wc_for_gw(gw, gw_stats, squad_players, best_bb_gw, best_fh_gw, chips_remaining)
 
-    # Step 3: Find optimal assignment (no two chips same GW)
-    # For <= 4 chips, brute force all valid assignments is feasible
-    best_total = -999
-    best_assignment: dict[str, tuple[int, float, dict | None]] = {}
+    # With at most four chips, keep the five best legal weeks per chip.
+    scores = {
+        "bboost": bb_scores,
+        "freehit": fh_scores,
+        "wildcard": wc_scores,
+        "3xc": {gw: score for gw, (score, _) in tc_scores.items()},
+    }
+    candidates = {chip: sorted(scores[chip], key=scores[chip].get, reverse=True)[:5] for chip in chips}
+    best_total = float("-inf")
+    best_assignment = {}
 
-    if len(chips) <= 1:
-        # Single chip — just pick the best GW
-        for chip in chips:
-            scores = {"bboost": bb_scores, "freehit": fh_scores, "wildcard": wc_scores}.get(chip, {})
-            if chip == "3xc":
-                if tc_scores:
-                    best_gw = max(tc_scores, key=lambda g: tc_scores[g][0])
-                    score, player = tc_scores[best_gw]
-                    best_assignment[chip] = (best_gw, score, player)
-            elif scores:
-                best_gw = max(scores, key=scores.get)
-                best_assignment[chip] = (best_gw, scores[best_gw], None)
-    else:
-        # Multiple chips — try all valid GW assignments
-        # Build score lookup for each chip
-        chip_gw_scores: dict[str, dict[int, float]] = {}
-        chip_gw_extra: dict[str, dict[int, dict | None]] = {}
-        for chip in chips:
-            if chip == "bboost":
-                chip_gw_scores[chip] = bb_scores
-                chip_gw_extra[chip] = {gw: None for gw in scan_gws}
-            elif chip == "freehit":
-                chip_gw_scores[chip] = fh_scores
-                chip_gw_extra[chip] = {gw: None for gw in scan_gws}
-            elif chip == "3xc":
-                chip_gw_scores[chip] = {gw: tc_scores[gw][0] for gw in tc_scores}
-                chip_gw_extra[chip] = {gw: tc_scores[gw][1] for gw in tc_scores}
-            elif chip == "wildcard":
-                chip_gw_scores[chip] = wc_scores
-                chip_gw_extra[chip] = {gw: None for gw in scan_gws}
+    def try_assignments(index: int, used: set[int], plan: dict, total: float):
+        nonlocal best_total, best_assignment
+        if index == len(chips):
+            # Near expiry, fit as many chips as possible, then maximize score.
+            if (len(plan), total) > (len(best_assignment), best_total):
+                best_total = total
+                best_assignment = plan.copy()
+            return
 
-        # For each chip, get top 5 candidate GWs to limit search space
-        chip_candidates: dict[str, list[int]] = {}
-        for chip in chips:
-            scores = chip_gw_scores.get(chip, {})
-            if scores:
-                sorted_gws = sorted(scores.keys(), key=lambda g: scores[g], reverse=True)
-                chip_candidates[chip] = sorted_gws[:5]
-            else:
-                chip_candidates[chip] = []
+        chip = chips[index]
+        for gw in candidates[chip]:
+            if gw in used:
+                continue
+            score = scores[chip][gw]
+            plan[chip] = (gw, score, tc_scores[gw][1] if chip == "3xc" else None)
+            try_assignments(index + 1, used | {gw}, plan, total + score)
+            del plan[chip]
+        if len(plan) + len(chips) - index - 1 >= len(best_assignment):
+            try_assignments(index + 1, used, plan, total)
 
-        # Try all combinations of candidate GWs (max 5^4 = 625 combos)
-        def _try_assignments(chip_idx: int, used_gws: set, current: dict, current_score: float):
-            nonlocal best_total, best_assignment
-
-            if chip_idx == len(chips):
-                if current_score > best_total:
-                    best_total = current_score
-                    best_assignment = dict(current)
-                return
-
-            chip = chips[chip_idx]
-            for gw in chip_candidates.get(chip, []):
-                if gw in used_gws:
-                    continue
-                score = chip_gw_scores.get(chip, {}).get(gw, -999)
-                extra = chip_gw_extra.get(chip, {}).get(gw)
-                current[chip] = (gw, score, extra)
-                used_gws.add(gw)
-                _try_assignments(chip_idx + 1, used_gws, current, current_score + score)
-                used_gws.remove(gw)
-                del current[chip]
-
-        _try_assignments(0, set(), {}, 0.0)
-
+    try_assignments(0, set(), {}, 0.0)
     return best_assignment
 
 
@@ -487,16 +451,11 @@ async def get_chip_strategy(team_id: int) -> dict:
         get_team_history(team_id),
     )
 
-    # Determine chips remaining — FPL resets all chips at halfway (after GW19)
     chips_used_list = history_data.get("chips", [])
-    halfway_gw = 19
-    if current_gw > halfway_gw:
-        chips_used_names = {c["name"] for c in chips_used_list if c["event"] > halfway_gw}
-    else:
-        chips_used_names = {c["name"] for c in chips_used_list if c["event"] <= halfway_gw}
-    chips_remaining = ALL_CHIPS - chips_used_names
+    windows = get_chip_windows(bootstrap, chips_used_list, next_gw)
+    chips_remaining = {name for name, (first, _) in windows.items() if first == next_gw}
 
-    if not chips_remaining:
+    if not windows:
         return {
             "team_id": team_id,
             "gameweek": current_gw,
@@ -505,7 +464,7 @@ async def get_chip_strategy(team_id: int) -> dict:
                 {"chip": CHIP_DISPLAY.get(c["name"], c["name"]), "gameweek": c["event"]} for c in chips_used_list
             ],
             "recommendations": [],
-            "message": "All chips have been used this season.",
+            "message": "No chips available for this gameweek.",
         }
 
     # Build data structures
@@ -527,7 +486,7 @@ async def get_chip_strategy(team_id: int) -> dict:
             bench_players.append(player)
 
     # Scan upcoming gameweeks
-    scan_gws = list(range(next_gw, min(next_gw + SCAN_WINDOW, 39)))
+    scan_gws = list(range(next_gw, min(next_gw + SCAN_WINDOW, max(stop for _, stop in windows.values()) + 1)))
 
     # Detect unscheduled fixtures and predict future DGWs
     teams_with_pending = _predict_dgw_teams(fixtures)
@@ -593,7 +552,7 @@ async def get_chip_strategy(team_id: int) -> dict:
 
     # Find optimal chip assignment using multi-chip sequencing
     assignment = _find_optimal_chip_assignment(
-        chips_remaining, scan_gws, gw_stats, bench_players, squad_players, bootstrap["elements"]
+        windows, scan_gws, gw_stats, bench_players, squad_players, bootstrap["elements"]
     )
 
     # Build recommendations from assignment
@@ -786,7 +745,7 @@ async def get_chip_strategy(team_id: int) -> dict:
         "team_id": team_id,
         "gameweek": current_gw,
         "scan_window": f"GW{next_gw}-GW{scan_gws[-1]}" if scan_gws else "N/A",
-        "chips_remaining": [CHIP_DISPLAY.get(c, c) for c in chips_remaining],
+        "chips_remaining": [CHIP_DISPLAY.get(c, c) for c in sorted(chips_remaining)],
         "chips_used": [
             {"chip": CHIP_DISPLAY.get(c["name"], c["name"]), "gameweek": c["event"]} for c in chips_used_list
         ],
@@ -797,7 +756,7 @@ async def get_chip_strategy(team_id: int) -> dict:
         result["pending_dgws"] = {
             "summary": (
                 f"{len(teams_with_pending)} teams have postponed fixtures that will create future DGWs. "
-                f"Consider waiting for official scheduling before using Triple Captain or Bench Boost."
+                f"Check chip deadlines before waiting for fixture confirmation."
             ),
             "teams": pending_dgws,
         }
