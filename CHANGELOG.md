@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.24.0] - 2026-12-28
+
+- Compare Free Hit drafts against the strongest legal XI from the last permanent squad, including captaincy, resale estimates and a total budget override.
+- Ignore unverified or stale community predictions and refresh expired gameweek data.
+- Preserve official fixture difficulty when team strength ratings are unusable.
+
 ## [0.23.0] - 2026-12-28
 
 - Add chip expiry checks, mini-league exposure, a squad dashboard and opt-in local deadline briefs.

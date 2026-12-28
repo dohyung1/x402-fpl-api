@@ -43,8 +43,8 @@ async def get_fixture_outlook(
         # Blend raw FDR with team strength for more accurate difficulty
         away_team = teams.get(away_id, {})
         home_team = teams.get(home_id, {})
-        home_fdr = _blend_fdr(fix["team_h_difficulty"], away_team.get("strength_attack_away", 1200))
-        away_fdr = _blend_fdr(fix["team_a_difficulty"], home_team.get("strength_attack_home", 1200))
+        home_fdr = _blend_fdr(fix["team_h_difficulty"], away_team.get("strength_attack_away"))
+        away_fdr = _blend_fdr(fix["team_a_difficulty"], home_team.get("strength_attack_home"))
 
         team_fixtures[home_id].append(
             {

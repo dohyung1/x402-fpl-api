@@ -339,7 +339,7 @@ def _sell_reason(player: dict, raw_player: dict | None = None) -> str:
     fixture = player.get("fixture")
     fdr = fixture["fdr"] if fixture else 3
     if fdr >= 4:
-        reasons.append("tough upcoming fixture (FDR %d)" % fdr)
+        reasons.append(f"tough upcoming fixture (FDR {fdr:g})")
     # Add news context if available
     if raw_player:
         news_text = format_news_for_reasoning(raw_player)

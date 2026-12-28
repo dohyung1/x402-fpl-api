@@ -599,7 +599,7 @@ async def is_hit_worth_it(
 
 
 @mcp.tool(structured_output=True)
-async def chip_strategy(team_id: int) -> dict:
+async def chip_strategy(team_id: int, free_hit_budget_m: float | None = None) -> dict:
     """
     Recommend when to use each remaining FPL chip for maximum impact.
 
@@ -611,13 +611,18 @@ async def chip_strategy(team_id: int) -> dict:
 
     Args:
         team_id: FPL team ID (the number in your FPL URL).
+        free_hit_budget_m: Optional total available in millions INCLUDING bank. If omitted check budget_basis before claiming affordability.
     """
+    if free_hit_budget_m is not None and (
+        not 0 < free_hit_budget_m <= 999 or round(free_hit_budget_m, 1) != free_hit_budget_m
+    ):
+        return _error("Provide total Free Hit funds in millions to one decimal place.")
     if err := _validate_team_id(team_id):
         return _error(err)
     try:
         from app.algorithms.chips import get_chip_strategy
 
-        return await get_chip_strategy(team_id=team_id)
+        return await get_chip_strategy(team_id=team_id, free_hit_budget_m=free_hit_budget_m)
     except Exception:
         logger.exception("chip_strategy failed")
         return _error("Failed to get chip strategy. Check that the team ID is correct and try again.")

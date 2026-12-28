@@ -1,41 +1,28 @@
-"""
-DGW/BGW community intelligence scraper.
-
-Fetches predicted Double Gameweek and Blank Gameweek data from
-trusted community sources to supplement FPL API fixture analysis.
-
-Sources:
-- FPL API fixtures (event=null for postponed matches)
-- Premier League official articles (confirmed schedule changes)
-- AllAboutFPL (community-maintained DGW/BGW tracker)
-
-Results are cached for 1 hour to avoid hammering external sites.
-"""
+"""Unconfirmed fixture predictions. Only FPL API fixtures can confirm a schedule."""
 
 import asyncio
-import logging
 import re
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 
 import httpx
 
-logger = logging.getLogger(__name__)
+INTEL_CACHE_TTL = 3600
+MAX_ARTICLE_AGE = timedelta(days=7)
 
-# Cache scraped intel for 1 hour — DGW news doesn't change by the minute
-_intel_cache: dict[str, tuple[dict, float]] = {}
-INTEL_CACHE_TTL = 3600  # seconds
-
-# Known community sources for DGW/BGW predictions
+# Only use reviewed article URLs for their specific season (starting year).
 SOURCES = [
     {
         "name": "premierleague.com",
         "url": "https://www.premierleague.com/en/news/4611210/what-we-know-so-far-about-blank-and-double-gameweeks-this-season",
-        "type": "official",
+        "season": 2025,
     },
     {
         "name": "allaboutfpl.com",
         "url": "https://allaboutfpl.com/2026/01/upcoming-fpl-double-blank-gameweeks-25-26-fpl-season/",
-        "type": "community",
+        "season": 2025,
     },
 ]
 
@@ -53,8 +40,8 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "IPS": ["ipswich", "ips"],
     "LEI": ["leicester", "lei"],
     "LIV": ["liverpool", "liv"],
-    "MCI": ["manchester city", "man city", "mci", "city"],
-    "MUN": ["manchester united", "man united", "man utd", "mun", "united"],
+    "MCI": ["manchester city", "man city", "mci"],
+    "MUN": ["manchester united", "man united", "man utd", "mun"],
     "NEW": ["newcastle", "new", "newcastle united"],
     "NFO": ["nottingham forest", "nfo", "forest", "nott'm forest"],
     "SOU": ["southampton", "sou"],
@@ -65,224 +52,204 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "LEE": ["leeds", "lee", "leeds united"],
 }
 
-# Reverse lookup: alias → short_name
-_ALIAS_TO_SHORT: dict[str, str] = {}
-for short, aliases in TEAM_ALIASES.items():
-    for alias in aliases:
-        _ALIAS_TO_SHORT[alias.lower()] = short
+_ALIAS_TO_SHORT = {alias: short for short, aliases in TEAM_ALIASES.items() for alias in aliases}
+_TEAM = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(_ALIAS_TO_SHORT, key=len, reverse=True))) + r")\b", re.I)
+_MARKER = re.compile(r"\b(double\s*(?:game\s*week|gw)|dgw|blank\s*(?:game\s*week|gw)|bgw)\s*([1-9]\d?)\b", re.I)
+_SEASON = re.compile(r"(?<![\d/-])(?:20)?(\d{2})\s*[/–-]\s*(?:20)?(\d{2})(?![\d/-])")
+_APPROVED = {(s["name"], s["url"], s["season"]) for s in SOURCES}
 
 
 def _match_team_name(text: str) -> str | None:
-    """Try to match a team name string to an FPL short_name."""
-    text_lower = text.lower().strip()
-    # Direct match
-    if text_lower in _ALIAS_TO_SHORT:
-        return _ALIAS_TO_SHORT[text_lower]
-    # Substring match (e.g., "Arsenal and Wolves" wouldn't match, but "Arsenal" would)
-    for alias, short in _ALIAS_TO_SHORT.items():
-        if alias in text_lower:
-            return short
-    return None
+    return _ALIAS_TO_SHORT.get(text.strip().lower())
 
 
 def _extract_dgw_bgw_from_text(text: str) -> dict:
-    """
-    Parse article text and extract DGW/BGW predictions.
-
-    Looks for patterns like:
-    - "Double Gameweek 33" / "DGW33" / "DGW 33"
-    - "Blank Gameweek 34" / "BGW34" / "BGW 34"
-    - Team names mentioned near these markers
-
-    Returns: {
-        "dgws": { gw_number: { "teams": [...], "status": "confirmed"|"predicted" } },
-        "bgws": { gw_number: { "teams": [...], "status": "confirmed"|"predicted" } },
-    }
-    """
-    result: dict[str, dict] = {"dgws": {}, "bgws": {}}
-
-    # Normalize text
-    text = text.replace("\n", " ").replace("\r", " ")
-
-    # Find DGW mentions: "Double Gameweek 33", "DGW33", "DGW 33"
-    dgw_pattern = r"(?:double\s*(?:game\s*week|gw)\s*(\d{1,2})|dgw\s*(\d{1,2}))"
-    for match in re.finditer(dgw_pattern, text, re.IGNORECASE):
-        gw = int(match.group(1) or match.group(2))
-        if gw < 1 or gw > 38:
+    """Keep teams local to a single unambiguous gameweek mention."""
+    result = {"dgws": {}, "bgws": {}}
+    for sentence in re.split(r"[.!?;\n]", text):
+        markers = {("dgws" if kind.lower().startswith("d") else "bgws", gw) for kind, gw in _MARKER.findall(sentence)}
+        if len(markers) != 1:
             continue
-
-        # Extract surrounding context (200 chars) to find team names
-        start = max(0, match.start() - 100)
-        end = min(len(text), match.end() + 200)
-        context = text[start:end]
-
-        teams = set()
-        for alias, short in _ALIAS_TO_SHORT.items():
-            if re.search(r"\b" + re.escape(alias) + r"\b", context, re.IGNORECASE):
-                teams.add(short)
-
-        # Determine status from context words
-        status = "predicted"
-        confirmed_words = ["confirmed", "official", "scheduled", "will play"]
-        for word in confirmed_words:
-            if word in context.lower():
-                status = "confirmed"
-                break
-
-        gw_key = str(gw)
-        if gw_key not in result["dgws"]:
-            result["dgws"][gw_key] = {"teams": [], "status": status}
-
-        existing_teams = set(result["dgws"][gw_key]["teams"])
-        existing_teams.update(teams)
-        result["dgws"][gw_key]["teams"] = sorted(existing_teams)
-
-        # Upgrade to confirmed if any source confirms
-        if status == "confirmed":
-            result["dgws"][gw_key]["status"] = "confirmed"
-
-    # Find BGW mentions: "Blank Gameweek 34", "BGW34", "BGW 34"
-    bgw_pattern = r"(?:blank\s*(?:game\s*week|gw)\s*(\d{1,2})|bgw\s*(\d{1,2}))"
-    for match in re.finditer(bgw_pattern, text, re.IGNORECASE):
-        gw = int(match.group(1) or match.group(2))
-        if gw < 1 or gw > 38:
+        kind, gw = markers.pop()
+        if int(gw) > 38:
             continue
-
-        start = max(0, match.start() - 100)
-        end = min(len(text), match.end() + 200)
-        context = text[start:end]
-
-        teams = set()
-        for alias, short in _ALIAS_TO_SHORT.items():
-            if re.search(r"\b" + re.escape(alias) + r"\b", context, re.IGNORECASE):
-                teams.add(short)
-
-        status = "predicted"
-        confirmed_words = ["confirmed", "official", "will not play", "will blank"]
-        for word in confirmed_words:
-            if word in context.lower():
-                status = "confirmed"
-                break
-
-        gw_key = str(gw)
-        if gw_key not in result["bgws"]:
-            result["bgws"][gw_key] = {"teams": [], "status": status}
-
-        existing_teams = set(result["bgws"][gw_key]["teams"])
-        existing_teams.update(teams)
-        result["bgws"][gw_key]["teams"] = sorted(existing_teams)
-
-        if status == "confirmed":
-            result["bgws"][gw_key]["status"] = "confirmed"
-
+        teams = {_ALIAS_TO_SHORT[name.lower()] for name in _TEAM.findall(sentence) if len(name) > 3 or name.isupper()}
+        info = result[kind].setdefault(gw, {"teams": [], "status": "predicted"})
+        info["teams"] = sorted(teams.union(info["teams"]))
     return result
 
 
-async def _fetch_article(url: str) -> str | None:
-    """Fetch article text from a URL. Returns None on failure."""
-    try:
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            },
-            follow_redirects=True,
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            # Strip HTML tags for basic text extraction
-            html = resp.text
-            # Remove script and style blocks
-            html = re.sub(r"<script[^>]*>.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
-            html = re.sub(r"<style[^>]*>.*?</style>", " ", html, flags=re.DOTALL | re.IGNORECASE)
-            # Remove HTML tags
-            text = re.sub(r"<[^>]+>", " ", html)
-            # Normalize whitespace
-            text = re.sub(r"\s+", " ", text).strip()
-            return text
-    except Exception as exc:
-        logger.warning("Failed to fetch DGW intel from %s: %s", url, exc)
-        return None
+class _Article(HTMLParser):
+    """Require identifiable article content and publisher-supplied dates."""
+
+    def __init__(self):
+        super().__init__()
+        self.title = []
+        self.body = []
+        self.dates = {}
+        self.in_title = self.in_article = False
+        self.articles = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            meta = dict(attrs)
+            key = meta.get("property")
+            if key in ("article:published_time", "article:modified_time"):
+                if key in self.dates:
+                    raise ValueError("ambiguous article date")
+                self.dates[key] = _timestamp(meta.get("content"))
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "article":
+            self.articles += 1
+            self.in_article = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        elif tag == "article":
+            self.in_article = False
+        elif tag in ("p", "li", "br", "div", "h2", "h3"):
+            self.body.append("\n")
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title.append(data)
+        elif self.in_article and self.lasttag not in ("script", "style"):
+            self.body.append(" ".join(data.split()))
 
 
-async def fetch_community_dgw_intel() -> dict:
-    """
-    Scrape community sources for DGW/BGW predictions.
+def _timestamp(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("missing timezone")
+    return stamp.astimezone(UTC)
 
-    Returns cached results if available. Merges data from multiple
-    sources, with official sources taking precedence for status.
 
-    Returns: {
-        "dgws": { "33": { "teams": ["ARS", "CHE", ...], "status": "predicted", "sources": [...] } },
-        "bgws": { "34": { "teams": ["ARS", "LIV", ...], "status": "confirmed", "sources": [...] } },
-        "fetched_at": "2026-03-16T...",
-        "sources_checked": [...],
-        "errors": [...]
-    }
-    """
-    cache_key = "community_dgw_intel"
-    now = time.monotonic()
+def _season(date: datetime) -> int:
+    return date.year if date.month >= 7 else date.year - 1
 
-    if cache_key in _intel_cache:
-        data, expires_at = _intel_cache[cache_key]
-        if now < expires_at:
-            return data
 
-    merged: dict[str, dict] = {"dgws": {}, "bgws": {}}
-    errors = []
-    sources_checked = []
+def _context(bootstrap: dict, next_gw: int, now: datetime):
+    if type(next_gw) is not int or not 1 <= next_gw <= 38:
+        raise ValueError
+    teams = bootstrap["teams"]
+    active = {team["short_name"] for team in teams}
+    if not active or len(active) != len(teams) or not all(re.fullmatch("[A-Z]{3}", name) for name in active):
+        raise ValueError
+    weeks = set()
+    seen = set()
+    for event in bootstrap["events"]:
+        gw = event["id"]
+        deadline = _timestamp(event["deadline_time"])
+        if type(gw) is not int or not 1 <= gw <= 38 or gw in seen or _season(deadline) != _season(now):
+            raise ValueError
+        seen.add(gw)
+        if event.get("is_next") and gw != next_gw:
+            raise ValueError
+        if deadline > now and not event.get("finished") and not event.get("is_current"):
+            weeks.add(gw)
+    if not weeks or min(weeks) != next_gw:
+        raise ValueError
+    return active, weeks
 
-    # Fetch all sources concurrently
-    tasks = [(src, _fetch_article(src["url"])) for src in SOURCES]
-    results = await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
 
-    for i, (src, _) in enumerate(tasks):
-        result = results[i]
-        sources_checked.append(src["name"])
+@dataclass(frozen=True)
+class _Evidence:
+    url: str
+    html: str
+    fetched: float
 
-        if isinstance(result, Exception):
-            errors.append(f"{src['name']}: {type(result).__name__}")
-            continue
 
-        if result is None:
-            errors.append(f"{src['name']}: failed to fetch")
-            continue
+# Cache only source evidence. Never reuse parsed predictions or caller-owned lists.
+_intel_cache: dict[str, _Evidence] = {}
 
-        parsed = _extract_dgw_bgw_from_text(result)
 
-        # Merge DGWs
-        for gw, info in parsed["dgws"].items():
-            if gw not in merged["dgws"]:
-                merged["dgws"][gw] = {"teams": [], "status": "predicted", "sources": []}
-            existing = set(merged["dgws"][gw]["teams"])
-            existing.update(info["teams"])
-            merged["dgws"][gw]["teams"] = sorted(existing)
-            merged["dgws"][gw]["sources"].append(src["name"])
-            # Official source upgrades status
-            if info["status"] == "confirmed" or src["type"] == "official":
-                merged["dgws"][gw]["status"] = "confirmed"
+async def _fetch_article(url: str) -> _Evidence:
+    cached = _intel_cache.get(url)
+    if isinstance(cached, _Evidence) and cached.url == url and 0 <= time.monotonic() - cached.fetched < INTEL_CACHE_TTL:
+        return cached
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        response = await client.get(url)
+        if response.status_code != 200 or str(response.url) != url:
+            raise ValueError("unverified response")
+        return _Evidence(url, response.text, time.monotonic())
 
-        # Merge BGWs
-        for gw, info in parsed["bgws"].items():
-            if gw not in merged["bgws"]:
-                merged["bgws"][gw] = {"teams": [], "status": "predicted", "sources": []}
-            existing = set(merged["bgws"][gw]["teams"])
-            existing.update(info["teams"])
-            merged["bgws"][gw]["teams"] = sorted(existing)
-            merged["bgws"][gw]["sources"].append(src["name"])
-            if info["status"] == "confirmed" or src["type"] == "official":
-                merged["bgws"][gw]["status"] = "confirmed"
 
+def _verified_predictions(evidence: _Evidence, now: datetime) -> dict:
+    article = _Article()
+    article.feed(evidence.html)
+    article.close()
+    published = article.dates["article:published_time"]
+    modified = article.dates.get("article:modified_time", published)
+    if not now - MAX_ARTICLE_AGE <= published <= modified <= now or _season(published) != _season(now):
+        raise ValueError("stale or inconsistent article dates")
+    expected = {(_season(now) % 100, (_season(now) + 1) % 100)}
+    title = " ".join(article.title)
+    body = " ".join(article.body)
+
+    def seasons(text):
+        return {(int(a), int(b)) for a, b in _SEASON.findall(text)}
+
+    if article.articles != 1 or article.in_article or seasons(title) != expected or seasons(body) - expected:
+        raise ValueError("unverified article season")
+    return _extract_dgw_bgw_from_text(body)
+
+
+async def fetch_community_dgw_intel(bootstrap: dict, next_gw: int) -> dict:
+    """Validate fresh and cached articles against raw bootstrap data."""
     output = {
-        "dgws": merged["dgws"],
-        "bgws": merged["bgws"],
-        "sources_checked": sources_checked,
-        "errors": errors,
+        "dgws": {},
+        "bgws": {},
+        "sources_checked": [],
+        "errors": [],
+        "uncertainty": "No verified community predictions available.",
     }
+    now = datetime.now(UTC)
+    try:
+        active, weeks = _context(bootstrap, next_gw, now)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        output["errors"].append("Missing or inconsistent bootstrap season, teams or gameweeks")
+        return output
 
-    # Cache the result
-    _intel_cache[cache_key] = (output, now + INTEL_CACHE_TTL)
+    sources = []
+    for src in SOURCES:
+        if (src.get("name"), src.get("url"), src.get("season")) not in _APPROVED or src["season"] != _season(now):
+            output["errors"].append("Unverified or out-of-season source")
+            continue
+        sources.append(src)
+        output["sources_checked"].append(src["name"])
 
+    results = await asyncio.gather(*(_fetch_article(src["url"]) for src in sources), return_exceptions=True)
+    for src, evidence in zip(sources, results):
+        if not isinstance(evidence, _Evidence) or evidence.url != src["url"]:
+            output["errors"].append(f"{src['name']}: source unavailable or unverified")
+            continue
+        try:
+            parsed = _verified_predictions(evidence, now)
+        except (KeyError, TypeError, ValueError, OverflowError, AssertionError):
+            output["errors"].append(f"{src['name']}: article date, content or season unverified")
+            continue
+        _intel_cache[src["url"]] = evidence
+        for kind, predictions in parsed.items():
+            for gw, prediction in predictions.items():
+                teams = active.intersection(prediction["teams"])
+                if not teams or int(gw) not in weeks:
+                    continue
+                info = output[kind].setdefault(gw, {"teams": [], "status": "predicted", "sources": []})
+                info["teams"] = sorted(teams.union(info["teams"]))
+                info["sources"].append(src["name"])
+    for gw in output["dgws"].keys() & output["bgws"].keys():
+        conflict = set(output["dgws"][gw]["teams"]).intersection(output["bgws"][gw]["teams"])
+        if conflict:
+            output["errors"].append(f"Conflicting community predictions omitted for GW{gw}")
+            for kind in ("dgws", "bgws"):
+                info = output[kind][gw]
+                info["teams"] = sorted(set(info["teams"]) - conflict)
+                if not info["teams"]:
+                    del output[kind][gw]
+    if output["dgws"] or output["bgws"]:
+        output["uncertainty"] = "Community predictions are unconfirmed. Check FPL API fixtures."
     return output
 
 
@@ -291,29 +258,20 @@ def merge_intel_with_api_predictions(
     community_intel: dict,
     teams_by_id: dict[int, dict],
 ) -> dict[int, list[int]]:
-    """
-    Merge community DGW intel with FPL API-based predictions.
-
-    Community intel uses short_names (e.g., "ARS"), while API predictions
-    use team IDs. This function converts and merges both.
-
-    Returns: enhanced { gameweek: [team_ids] } dict.
-    """
-    # Build short_name → team_id lookup
-    short_to_id: dict[str, int] = {}
-    for tid, team in teams_by_id.items():
-        short_to_id[team.get("short_name", "")] = tid
-
-    merged = dict(api_predictions)
-
-    for gw_str, info in community_intel.get("dgws", {}).items():
-        gw = int(gw_str)
-        existing_teams = set(merged.get(gw, []))
-        for short_name in info.get("teams", []):
-            tid = short_to_id.get(short_name)
-            if tid:
-                existing_teams.add(tid)
-        if existing_teams:
-            merged[gw] = sorted(existing_teams)
-
+    """Combine predictions only. Keep confirmed API fixtures separate."""
+    short_to_id = {team.get("short_name"): tid for tid, team in teams_by_id.items()}
+    merged = {gw: list(ids) for gw, ids in api_predictions.items()}
+    predictions = community_intel.get("dgws") if isinstance(community_intel, dict) else None
+    if not isinstance(predictions, dict):
+        return merged
+    for key, info in predictions.items():
+        if not re.fullmatch(r"[1-9]\d?", str(key)) or int(key) > 38 or not isinstance(info, dict):
+            continue
+        teams = info.get("teams")
+        if not isinstance(teams, list) or info.get("status", "predicted") != "predicted":
+            continue
+        ids = {short_to_id[name] for name in teams if isinstance(name, str) and name in short_to_id}
+        if ids:
+            gw = int(key)
+            merged[gw] = sorted(ids.union(merged.get(gw, [])))
     return merged
