@@ -99,3 +99,30 @@ async def test_local_briefing_once_and_rollback(tmp_path, monkeypatch):
     assert path.is_file() and "GW18" in path.read_text()
     assert await save_briefing(1, hub, tmp_path, NOW) is None
     assert hub.await_count == 2
+
+
+async def test_hub_rejects_twelfth_starter_before_recommending(monkeypatch):
+    import app.fpl_client as api
+    from mcp_server import fpl_manager_hub
+
+    roles = [1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 1, 2, 2, 3]
+    data = {
+        "events": [{"id": 17, "is_current": True, "is_next": False}, {"id": 18, "is_next": True}],
+        "teams": [{"id": 1}],
+        "elements": [dict(id=i, team=1, element_type=role) for i, role in enumerate(roles, 1)],
+    }
+    picks = [
+        dict(element=i, position=min(i, 11) if i == 12 else i, is_captain=i == 3, is_vice_captain=i == 4)
+        for i in range(1, 16)
+    ]
+    for name, value in (
+        ("get_bootstrap", data),
+        ("get_manager_status", {}),
+        ("get_team_picks", {"picks": picks}),
+        ("get_team_history", {}),
+        ("get_fixtures", []),
+    ):
+        monkeypatch.setattr(api, name, AsyncMock(return_value=value))
+    result = await fpl_manager_hub(42)
+    assert result["squad_valid"] is False
+    assert result["isError"] and "captain_recommendation" not in result
