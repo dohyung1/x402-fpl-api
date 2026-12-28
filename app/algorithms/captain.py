@@ -41,7 +41,7 @@ Weights tuned against GW1-29 actuals via scripts/backtest.py.
 
 import logging
 
-from app.algorithms import INJURY_STATUSES, POSITION_MAP, detect_streak
+from app.algorithms import INJURY_STATUSES, POSITION_MAP, detect_streak, selectable
 from app.algorithms.news import format_news_for_reasoning, news_penalty_score
 from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek
 
@@ -405,23 +405,14 @@ def _build_reasoning(player: dict, fixtures: list[dict] | None, score: float) ->
     return ", ".join(parts).capitalize() + f" (score: {score})"
 
 
-async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict:
-    """
-    Return top N captain recommendations for the given gameweek.
-    If gameweek is None, uses the next gameweek (what managers are prepping for).
-    """
-    bootstrap, fixtures = await _gather_data()
-
-    if gameweek is None:
-        gameweek = get_next_gameweek(bootstrap)
-
-    teams = {t["id"]: t for t in bootstrap["teams"]}
-    fixture_map = _build_fixture_map(fixtures, gameweek, teams_by_id=teams)
-
+def rank_captains(players, fixture_map, top_n):
+    """One candidate pool and ranking for recommendations and historical replay."""
+    if top_n <= 0:
+        return []
     scored = []
-    for player in bootstrap["elements"]:
+    for player in players:
         player_fixtures = fixture_map.get(player["team"])
-        if not player_fixtures:
+        if not player_fixtures or not selectable(player):
             continue  # skip players with no fixture this GW (blank gameweek)
         score = _score_player(player, player_fixtures)
         scored.append((score, player, player_fixtures))
@@ -443,6 +434,23 @@ async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict
         if len(top) >= top_n:
             break
 
+    return top
+
+
+async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict:
+    """
+    Return top N captain recommendations for the given gameweek.
+    If gameweek is None, uses the next gameweek (what managers are prepping for).
+    """
+    bootstrap, fixtures = await _gather_data()
+
+    if gameweek is None:
+        gameweek = get_next_gameweek(bootstrap)
+
+    teams = {t["id"]: t for t in bootstrap["teams"]}
+    fixture_map = _build_fixture_map(fixtures, gameweek, teams_by_id=teams)
+
+    top = rank_captains(bootstrap["elements"], fixture_map, top_n)
     picks = []
     for score, player, player_fixtures in top:
         team = teams.get(player["team"], {})

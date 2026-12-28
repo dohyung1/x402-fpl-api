@@ -51,6 +51,12 @@ async def _fetch(path: str, ttl: int | None = None) -> Any:
                 data = resp.json()
                 break
         except (httpx.HTTPStatusError, httpx.ConnectError, httpx.TimeoutException) as exc:
+            if (
+                isinstance(exc, httpx.HTTPStatusError)
+                and 400 <= exc.response.status_code < 500
+                and exc.response.status_code != 408
+            ):
+                raise
             last_exc = exc
             if attempt < MAX_RETRIES:
                 logger.warning("FPL API attempt %d failed for %s: %s", attempt + 1, path, exc)
@@ -180,16 +186,74 @@ async def get_manager_info(team_id: int) -> dict:
     return await _fetch(f"/entry/{team_id}/", ttl=120)
 
 
-async def get_manager_status(team_id: int, bootstrap: dict) -> dict:
-    """
-    Auto-detect a manager's current status: bank, free transfers,
-    chips used, and overall rank.
+CHIP_CODES = {"wildcard", "bboost", "freehit", "3xc"}
 
-    Logic for free transfers:
-      - Base: 1 FT per gameweek
-      - If 0 transfers made last GW → rolled over to 2 (max 2)
-      - Wildcard/free hit resets to 1
-    """
+
+def get_chip_windows(bootstrap: dict, chips_used: list[dict], planning_gw: int) -> dict[str, tuple[int, int]]:
+    """First and last playable weeks left in each allocation covering planning_gw."""
+    # get_next_gameweek falls back to the last event after the final deadline.
+    if any(
+        event["id"] == planning_gw and (event.get("finished") or event.get("is_current"))
+        for event in bootstrap.get("events", [])
+    ):
+        return {}
+
+    windows = bootstrap.get("chips")
+    if not windows:
+        # Older bootstrap snapshots omit chip metadata.
+        windows = [
+            {"name": name, "start_event": start, "stop_event": stop}
+            for name in CHIP_CODES
+            for start, stop in [(2 if name in ("wildcard", "freehit") else 1, 19), (20, 38)]
+        ]
+
+    windows_left = {}
+    freehit_cooldown = any(c["name"] == "freehit" and c["event"] == planning_gw - 1 for c in chips_used)
+    for window in windows:
+        name = window.get("name")
+        start, stop = window.get("start_event"), window.get("stop_event")
+        if name not in CHIP_CODES or not isinstance(start, int) or not isinstance(stop, int):
+            continue
+        if start <= planning_gw <= stop and not any(
+            chip["name"] == name and start <= chip["event"] <= planning_gw for chip in chips_used
+        ):
+            first = planning_gw + 1 if name == "freehit" and freehit_cooldown else planning_gw
+            if first <= stop:
+                windows_left[name] = (first, stop)
+    return windows_left
+
+
+def get_chip_deadlines(bootstrap: dict, chips_used: list[dict], planning_gw: int) -> dict[str, int]:
+    """Inclusive deadlines for chips playable in planning_gw."""
+    windows = get_chip_windows(bootstrap, chips_used, planning_gw)
+    return {name: stop for name, (first, stop) in windows.items() if first == planning_gw}
+
+
+def get_chips_remaining(bootstrap: dict, chips_used: list[dict], planning_gw: int) -> list[str]:
+    """Return sorted API chip codes using the raw history chips list."""
+    return sorted(get_chip_deadlines(bootstrap, chips_used, planning_gw))
+
+
+def _next_free_transfers(bootstrap: dict, history: dict, entry: dict, current_gw: int) -> int:
+    """Replay weekly balances, preserving saved transfers during unlimited-transfer chips."""
+    cap = 1 + bootstrap.get("game_settings", {}).get("max_extra_free_transfers", 4)
+    unlimited = {c["event"] for c in history.get("chips", []) if c["name"] in ("wildcard", "freehit")}
+    rows = {row["event"]: row for row in history.get("current", []) if row["event"] <= current_gw}
+    rows[current_gw] = {**rows.get(current_gw, {}), **entry}
+    balance = 1
+    for gw, row in sorted(rows.items()):
+        # Initial squad selection earns only the first transfer for GW2.
+        if gw == 1 or gw in unlimited:
+            continue
+        if row.get("event_transfers_cost", 0) > 0:
+            balance = 1
+        else:
+            balance = min(cap, max(0, balance - row.get("event_transfers", 0)) + 1)
+    return balance
+
+
+async def get_manager_status(team_id: int, bootstrap: dict) -> dict:
+    """Return current manager stats and estimated resources for the next deadline."""
     current_gw = get_current_gameweek(bootstrap)
     picks_data = await get_team_picks(team_id, current_gw)
     history_data = await get_team_history(team_id)
@@ -204,33 +268,9 @@ async def get_manager_status(team_id: int, bootstrap: dict) -> dict:
     chips = history_data.get("chips", [])
     chip_this_gw = next((c["name"] for c in chips if c["event"] == current_gw), None)
 
-    # 2025/26 rule: managers can bank up to 5 free transfers (1 base + 4 rolled).
-    # FPL API game_settings.max_extra_free_transfers = 4.
-    max_free_transfers = 5
-    if chip_this_gw in ("wildcard", "freehit"):
-        free_transfers = 1
-    elif event_transfers == 0:
-        # Rolled over — estimate based on entry_history limit field if available,
-        # otherwise assume +1 banked (up to max). The actual count comes from
-        # entry_history.event_transfers_cost and bank logic, but a simple heuristic
-        # is: previous FTs + 1 (capped at max). Without prior GW data, assume 2.
-        free_transfers = min(max_free_transfers, 2)
-    else:
-        free_transfers = 1
-
-    # Chips remaining — FPL resets all chips at the halfway point (after GW19).
-    # Each half of the season gets a full set: wildcard, bench boost, free hit, triple captain.
-    all_chips = {"wildcard", "bboost", "freehit", "3xc"}
-    halfway_gw = 19  # chips reset after this gameweek
-
-    if current_gw > halfway_gw:
-        # Second half: only count chips used in GW20+
-        chips_used_this_half = {c["name"] for c in chips if c["event"] > halfway_gw}
-    else:
-        # First half: only count chips used in GW1-19
-        chips_used_this_half = {c["name"] for c in chips if c["event"] <= halfway_gw}
-
-    chips_remaining = sorted(all_chips - chips_used_this_half)
+    next_gw = get_next_gameweek(bootstrap)
+    free_transfers = _next_free_transfers(bootstrap, history_data, entry_history, current_gw)
+    chips_remaining = get_chips_remaining(bootstrap, chips, next_gw)
 
     return {
         "bank": round(bank, 1),
@@ -238,7 +278,7 @@ async def get_manager_status(team_id: int, bootstrap: dict) -> dict:
         "overall_rank": overall_rank,
         "total_points": total_points,
         "current_gameweek": current_gw,
-        "next_gameweek": get_next_gameweek(bootstrap),
+        "next_gameweek": next_gw,
         "chips_used": [{"name": c["name"], "gameweek": c["event"]} for c in chips],
         "chips_remaining": chips_remaining,
         "chip_active_this_gw": chip_this_gw,

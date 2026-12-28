@@ -1,92 +1,95 @@
-name: GW Snapshot & Weight Optimizer
-
-# Run before each GW deadline (snapshot) and ~48h after (optimize with results).
-# Deadlines from FPL API as of 2026-03-17. Times are UTC.
-#
-# GW31: deadline 2026-03-20 18:30 UTC → snapshot Mar 20 12:00, optimize Mar 23 06:00
-# GW32: deadline 2026-04-10 17:30 UTC → snapshot Apr 10 12:00, optimize Apr 13 06:00
-# GW33: deadline 2026-04-18 10:00 UTC → snapshot Apr 18 06:00, optimize Apr 21 06:00
-# GW34: deadline 2026-04-24 17:30 UTC → snapshot Apr 24 12:00, optimize Apr 27 06:00
-# GW35: deadline 2026-05-02 12:30 UTC → snapshot May  2 06:00, optimize May  5 06:00
-# GW36: deadline 2026-05-09 12:30 UTC → snapshot May  9 06:00, optimize May 12 06:00
-# GW37: deadline 2026-05-17 12:30 UTC → snapshot May 17 06:00, optimize May 20 06:00
-# GW38: deadline 2026-05-24 13:30 UTC → snapshot May 24 06:00, optimize May 27 06:00
+name: GW snapshots and backtests
 
 on:
   schedule:
-    # PRE-DEADLINE snapshots — capture player stats before managers lock teams
-    # ~6h before each deadline to ensure fresh data
-    - cron: "0 12 20 3 *"   # GW31 — Mar 20 12:00 UTC
-    - cron: "0 12 10 4 *"   # GW32 — Apr 10 12:00 UTC
-    - cron: "0 6 18 4 *"    # GW33 — Apr 18 06:00 UTC
-    - cron: "0 12 24 4 *"   # GW34 — Apr 24 12:00 UTC
-    - cron: "0 6 2 5 *"     # GW35 — May  2 06:00 UTC
-    - cron: "0 6 9 5 *"     # GW36 — May  9 06:00 UTC
-    - cron: "0 6 17 5 *"    # GW37 — May 17 06:00 UTC
-    - cron: "0 6 24 5 *"    # GW38 — May 24 06:00 UTC
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
-    # POST-GW optimizer runs — ~48h after deadline (results finalized)
-    - cron: "0 6 23 3 *"    # after GW31 — Mar 23 06:00 UTC
-    - cron: "0 6 13 4 *"    # after GW32 — Apr 13 06:00 UTC
-    - cron: "0 6 21 4 *"    # after GW33 — Apr 21 06:00 UTC
-    - cron: "0 6 27 4 *"    # after GW34 — Apr 27 06:00 UTC
-    - cron: "0 6 5 5 *"     # after GW35 — May  5 06:00 UTC
-    - cron: "0 6 12 5 *"    # after GW36 — May 12 06:00 UTC
-    - cron: "0 6 20 5 *"    # after GW37 — May 20 06:00 UTC
-    - cron: "0 6 27 5 *"    # after GW38 — May 27 06:00 UTC
+permissions:
+  contents: read
+  actions: read
 
-  workflow_dispatch:  # allow manual trigger
+concurrency:
+  group: gw-snapshot-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  snapshot-and-optimize:
+  rolling:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
+    env:
+      UV_LOCKED: "1"
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Restore snapshot cache
-        uses: actions/cache@v4
         with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+
+      # Accept only this workflow's default-branch state, including partial
+      # progress saved when a later backtest failed. Fail closed on API errors.
+      - name: Locate latest archive
+        id: archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          archives=$(gh api "$repo/actions/artifacts?name=gw-history&per_page=100")
+          candidates=$(jq -r --arg branch "$GITHUB_REF_NAME" '
+            .artifacts[] | select(.expired == false and .workflow_run.head_branch == $branch)
+            | [.workflow_run.id, .created_at] | @tsv' <<< "$archives")
+          while read -r run created; do
+            [[ -n "$run" ]] || break
+            metadata=$(gh api "$repo/actions/runs/$run")
+            if jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .head_repository.full_name == $repo and .path == ".github/workflows/gw-snapshot.yml"
+              and (.event == "schedule" or .event == "workflow_dispatch")' <<< "$metadata" >/dev/null; then
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              if (( $(date +%s) - $(date -d "$created" +%s) >= 604800 )); then
+                echo "renew=true" >> "$GITHUB_OUTPUT"
+              fi
+              break
+            fi
+          done <<< "$candidates"
+
+      - uses: actions/download-artifact@v5
+        if: steps.archive.outputs.run
+        with:
+          name: gw-history
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.archive.outputs.run }}
+          path: data
+
+      - name: Capture before deadline
+        id: capture
+        run: |
+          mkdir -p data/snapshots data/backtests
+          touch "$RUNNER_TEMP/gw-start"
+          uv run python scripts/snapshot_gw.py
+
+      - name: Backtest checked gameweeks
+        if: "!cancelled() && steps.capture.outcome != 'skipped'"
+        run: uv run python scripts/snapshot_gw.py --post-gw
+
+      - name: Check for new or refreshed data
+        id: changes
+        if: "!cancelled() && steps.capture.outcome != 'skipped'"
+        run: |
+          if [[ -n "$(find data/snapshots data/backtests -name '*.json' -newer "$RUNNER_TEMP/gw-start" -print -quit)" ]]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: >-
+          !cancelled() && steps.changes.outcome == 'success' &&
+          (steps.changes.outputs.save || steps.archive.outputs.renew)
+        with:
+          name: gw-history
           path: |
             data/snapshots
-            data/backtest_cache
-            data/optimized_weights.json
-            data/evaluation.csv
-            data/evaluation.json
-            data/accuracy_audit.json
-            data/accuracy_audit.csv
-          key: gw-snapshots-${{ github.run_number }}
-          restore-keys: |
-            gw-snapshots-
-
-      - name: Take GW snapshot
-        run: uv run python scripts/snapshot_gw.py
-
-      - name: Cache live data for optimizer
-        run: uv run python scripts/backtest.py --gameweeks 1-38 2>/dev/null || true
-
-      - name: Evaluate GW accuracy
-        run: uv run python scripts/evaluate_gw.py --all 2>/dev/null || true
-
-      - name: Run accuracy audit
-        run: uv run python scripts/accuracy_audit.py --json-only 2>/dev/null || true
-
-      - name: Run weight optimizer
-        run: uv run python -m app.algorithms.weight_optimizer
-
-      - name: Save snapshot cache
-        uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: |
-            data/snapshots
-            data/backtest_cache
-            data/optimized_weights.json
-            data/evaluation.csv
-            data/evaluation.json
-            data/accuracy_audit.json
-            data/accuracy_audit.csv
-          key: gw-snapshots-${{ github.run_number }}
+            data/backtests
+          if-no-files-found: error
+          retention-days: 30

@@ -7,7 +7,7 @@ Runs after a gameweek finishes and compares:
   3. Baselines (Haaland, most-owned captain)
   4. Transfer quality (buy vs sell point difference)
 
-Appends results to data/evaluation.csv for tracking over time.
+Writes results to data/evaluation.csv for tracking over time.
 
 Usage:
     python scripts/evaluate_gw.py              # evaluate last finished GW
@@ -26,18 +26,19 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.algorithms import selectable  # noqa: E402
 from app.algorithms.captain import (  # noqa: E402
     _build_fixture_map,
-    _score_player,
+    rank_captains,
 )
 from app.algorithms.differentials import _differential_score  # noqa: E402
-from app.fpl_client import get_bootstrap, get_fixtures, get_live_points  # noqa: E402
+from app.replay import load_replays  # noqa: E402
 
-CACHE_DIR = PROJECT_ROOT / "data" / "eval_cache"
 EVAL_CSV = PROJECT_ROOT / "data" / "evaluation.csv"
 EVAL_JSON = PROJECT_ROOT / "data" / "evaluation.json"
 
 CSV_COLUMNS = [
+    "season",
     "gw",
     "algo_version",
     "captain_name",
@@ -60,38 +61,6 @@ CSV_COLUMNS = [
 ]
 
 
-def _cache_path(key: str) -> Path:
-    return CACHE_DIR / f"{key}.json"
-
-
-def _read_cache(key: str):
-    path = _cache_path(key)
-    if path.exists():
-        with open(path) as f:
-            return json.load(f)
-    return None
-
-
-def _write_cache(key: str, data):
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(_cache_path(key), "w") as f:
-        json.dump(data, f)
-
-
-async def _cached_live(gw: int) -> dict:
-    key = f"live_gw{gw}"
-    data = _read_cache(key)
-    if data:
-        return data
-    data = await get_live_points(gw)
-    _write_cache(key, data)
-    return data
-
-
-def _get_finished_gws(bootstrap: dict) -> list[int]:
-    return [gw["id"] for gw in bootstrap["events"] if gw["finished"]]
-
-
 def _player_gw_points(live_data: dict, player_id: int) -> int:
     """Get a player's actual points from live GW data."""
     for entry in live_data.get("elements", []):
@@ -100,10 +69,13 @@ def _player_gw_points(live_data: dict, player_id: int) -> int:
     return 0
 
 
-async def evaluate_gameweek(gw: int, bootstrap: dict, fixtures: list) -> dict:
-    """Evaluate all tools for a single finished gameweek."""
-    live_data = await _cached_live(gw)
+async def evaluate_gameweek(gw: int) -> dict | None:
+    replay = (await load_replays(gw, gw)).get(gw)
+    return _evaluate(gw, *replay) if replay else None
 
+
+def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
+    fixtures = bootstrap["fixtures"]
     players = bootstrap["elements"]
     teams = {t["id"]: t for t in bootstrap["teams"]}
 
@@ -133,15 +105,10 @@ async def evaluate_gameweek(gw: int, bootstrap: dict, fixtures: list) -> dict:
     # --- 1. CAPTAIN PICK EVALUATION ---
     fixture_map = _build_fixture_map(fixtures, gw, teams_by_id=teams)
 
-    scored_players = []
-    for p in players:
-        player_fixtures = fixture_map.get(p["team"])
-        score = _score_player(p, player_fixtures)
-        scored_players.append((score, p))
-
-    scored_players.sort(key=lambda x: x[0], reverse=True)
-    top_pick = scored_players[0][1]
-    top5_picks = [sp[1] for sp in scored_players[:5]]
+    top5_picks = [p for _, p, _ in rank_captains(players, fixture_map, 5)]
+    if not top5_picks:
+        return None
+    top_pick = top5_picks[0]
 
     captain_info = points_by_id.get(top_pick["id"], {})
     captain_pts = captain_info.get("points", 0)
@@ -177,7 +144,7 @@ async def evaluate_gameweek(gw: int, bootstrap: dict, fixtures: list) -> dict:
         ownership = float(p.get("selected_by_percent") or 0)
         if ownership > 10.0:
             continue
-        if p.get("status") in {"i", "u"}:
+        if not selectable(p) or not fixture_map.get(p["team"]):
             continue
         player_fixtures = fixture_map.get(p["team"])
         dscore = _differential_score(p, player_fixtures, ownership)
@@ -198,6 +165,7 @@ async def evaluate_gameweek(gw: int, bootstrap: dict, fixtures: list) -> dict:
     diff_avg_pts = round(diff_total_pts / max(1, diff_count), 1)
 
     return {
+        "season": bootstrap["season"],
         "gw": gw,
         "algo_version": "2.5",
         "captain_name": top_pick["web_name"],
@@ -238,17 +206,21 @@ async def evaluate_gameweek(gw: int, bootstrap: dict, fixtures: list) -> dict:
     }
 
 
-def _append_csv(result: dict):
-    """Append a result row to the evaluation CSV."""
+def _save_csv(results: list[dict]):
+    """Replace replayed rows and exclude legacy rows without season provenance."""
     EVAL_CSV.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not EVAL_CSV.exists()
-
-    with open(EVAL_CSV, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-        if write_header:
-            writer.writeheader()
-        row = {k: result.get(k, "") for k in CSV_COLUMNS}
-        writer.writerow(row)
+    rows = {}
+    if EVAL_CSV.exists():
+        with EVAL_CSV.open() as f:
+            for row in csv.DictReader(f):
+                if row.get("season") and row.get("gw"):
+                    rows[row["season"], row["gw"]] = row
+    for result in results:
+        rows[result["season"], str(result["gw"])] = result
+    with EVAL_CSV.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows.values())
 
 
 def _print_result(result: dict):
@@ -341,45 +313,17 @@ async def main():
     parser.add_argument("--all", action="store_true", help="Evaluate all finished GWs")
     args = parser.parse_args()
 
-    bootstrap = await get_bootstrap()
-    fixtures = await get_fixtures()
-    finished_gws = _get_finished_gws(bootstrap)
-
-    if not finished_gws:
-        print("No finished gameweeks to evaluate.")
+    replays = await load_replays(args.gw, args.gw, latest=args.gw is None and not args.all)
+    if not replays:
+        print("No eligible finished gameweeks to evaluate. Skipping.")
         return
 
-    if args.gw:
-        gws_to_eval = [args.gw]
-    elif args.all:
-        gws_to_eval = finished_gws
-    else:
-        # Default: last finished GW
-        gws_to_eval = [finished_gws[-1]]
-
-    # Check which GWs are already evaluated
-    existing_gws = set()
-    if EVAL_CSV.exists():
-        with open(EVAL_CSV) as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                existing_gws.add(int(row["gw"]))
-
     all_results = []
-    new_results = []
-
-    for gw in gws_to_eval:
-        if gw not in finished_gws:
-            print(f"  GW{gw} not finished yet — skipping")
+    for gw, (snapshot, live) in replays.items():
+        result = _evaluate(gw, snapshot, live)
+        if result is None:
             continue
-
-        result = await evaluate_gameweek(gw, bootstrap, fixtures)
         all_results.append(result)
-
-        if gw not in existing_gws:
-            _append_csv(result)
-            new_results.append(gw)
-
         _print_result(result)
 
     # Season summary
@@ -391,8 +335,7 @@ async def main():
     with open(EVAL_JSON, "w") as f:
         json.dump(all_results, f, indent=2)
 
-    if new_results:
-        print(f"  New evaluations saved to {EVAL_CSV}: GW{', GW'.join(str(g) for g in new_results)}")
+    _save_csv(all_results)
     print(f"  Detailed results: {EVAL_JSON}")
 
 

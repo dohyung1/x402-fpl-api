@@ -41,3 +41,13 @@ def detect_streak(player: dict) -> dict:
             "streak": "neutral",
             "detail": f"Form {form} in line with season avg {ppg}",
         }
+
+
+def selectable(player: dict) -> bool:
+    """Only offer currently selectable, unflagged players as recommendations."""
+    return (
+        player.get("status") == "a"
+        and player.get("can_select", True)
+        and not player.get("removed", False)
+        and player.get("chance_of_playing_next_round") != 0
+    )

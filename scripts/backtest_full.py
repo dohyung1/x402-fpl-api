@@ -1,13 +1,12 @@
 """
 Full-suite backtest for FPL algorithm accuracy.
 
-Runs four backtest categories across finished gameweeks:
+Runs three backtest categories across finished gameweeks:
   1. Differentials   — did our low-ownership picks actually score well?
   2. Transfers       — did sell candidates underperform and buys outperform?
-  3. BPS accuracy    — projected bonus vs actual confirmed bonus
-  4. Blank-GW detect — did we correctly identify teams with no fixtures?
+  3. Blank-GW detect — did we correctly identify teams with no fixtures?
 
-Reuses the disk-cache pattern from scripts/backtest.py.
+BPS requires in-match inputs and is excluded from predeadline replay.
 
 Usage:
     python scripts/backtest_full.py                  # all finished GWs
@@ -21,78 +20,16 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
 
 # Allow running from project root: `python scripts/backtest_full.py`
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.algorithms import selectable  # noqa: E402
 from app.algorithms.captain import _build_fixture_map  # noqa: E402
 from app.algorithms.differentials import _differential_score  # noqa: E402
-from app.algorithms.live import _calculate_fixture_bps  # noqa: E402
 from app.algorithms.transfers import _player_value_score  # noqa: E402
-from app.fpl_client import get_bootstrap, get_fixtures, get_live_points  # noqa: E402
-
-# ---------------------------------------------------------------------------
-# Disk cache — reuse the same cache dir as scripts/backtest.py
-# ---------------------------------------------------------------------------
-CACHE_DIR = PROJECT_ROOT / "data" / "backtest_cache"
-
-
-def _cache_path(key: str) -> Path:
-    return CACHE_DIR / f"{key}.json"
-
-
-def _read_cache(key: str) -> Any | None:
-    path = _cache_path(key)
-    if path.exists():
-        with open(path, "r") as f:
-            return json.load(f)
-    return None
-
-
-def _write_cache(key: str, data: Any) -> None:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(_cache_path(key), "w") as f:
-        json.dump(data, f)
-
-
-async def cached_bootstrap() -> dict:
-    data = _read_cache("bootstrap")
-    if data is not None:
-        return data
-    data = await get_bootstrap()
-    _write_cache("bootstrap", data)
-    return data
-
-
-async def cached_fixtures() -> list:
-    data = _read_cache("fixtures")
-    if data is not None:
-        return data
-    data = await get_fixtures()
-    _write_cache("fixtures", data)
-    return data
-
-
-async def cached_live_points(gw: int) -> dict:
-    key = f"live_gw{gw}"
-    data = _read_cache(key)
-    if data is not None:
-        return data
-    data = await get_live_points(gw)
-    _write_cache(key, data)
-    return data
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def get_finished_gameweeks(bootstrap: dict) -> list[int]:
-    """Return sorted list of finished gameweek IDs."""
-    return sorted(gw["id"] for gw in bootstrap["events"] if gw["finished"])
+from app.replay import load_replays  # noqa: E402
 
 
 def _build_actual_points_map(live_data: dict) -> dict[int, int]:
@@ -143,7 +80,7 @@ def backtest_differentials_gw(
         if ownership > max_ownership_pct:
             continue
         # Skip unavailable players (same filter as production)
-        if player.get("status") in {"i", "d", "s", "u"}:
+        if not selectable(player):
             continue
         player_fixtures = fixture_map.get(player["team"])
         if not player_fixtures:
@@ -228,8 +165,11 @@ def backtest_transfers_gw(
 
     # Score all available players
     by_position: dict[int, list[tuple[float, dict]]] = defaultdict(list)
+    future = [
+        _build_fixture_map(fixtures, g, teams_by_id=teams_by_id) for g in range(gameweek + 1, min(gameweek + 3, 39))
+    ]
     for player in bootstrap["elements"]:
-        if player.get("status") in {"i", "d", "s", "u"}:
+        if not selectable(player):
             continue
         player_fixtures = fixture_map.get(player["team"])
         if not player_fixtures:
@@ -237,7 +177,7 @@ def backtest_transfers_gw(
         # Only consider players with meaningful minutes this season
         if player.get("minutes", 0) < 90:
             continue
-        score = _player_value_score(player, player_fixtures)
+        score = _player_value_score(player, player_fixtures, [fm.get(player["team"], []) for fm in future])
         by_position[player["element_type"]].append((score, player))
 
     sell_pts_list = []
@@ -258,9 +198,7 @@ def backtest_transfers_gw(
             pid = player["id"]
             pts = actual_pts.get(pid, 0)
             mins = actual_mins.get(pid, 0)
-            # Only count if the player actually had a chance to play
-            if mins > 0 or pts > 0:
-                sell_pts_list.append(pts)
+            sell_pts_list.append(pts)
             sell_details.append(
                 {
                     "name": player["web_name"],
@@ -274,8 +212,7 @@ def backtest_transfers_gw(
             pid = player["id"]
             pts = actual_pts.get(pid, 0)
             mins = actual_mins.get(pid, 0)
-            if mins > 0 or pts > 0:
-                buy_pts_list.append(pts)
+            buy_pts_list.append(pts)
             buy_details.append(
                 {
                     "name": player["web_name"],
@@ -301,112 +238,7 @@ def backtest_transfers_gw(
 
 
 # ---------------------------------------------------------------------------
-# 3. BPS accuracy backtest
-# ---------------------------------------------------------------------------
-
-
-def backtest_bps_gw(
-    bootstrap: dict,
-    fixtures: list,
-    live_data: dict,
-    gameweek: int,
-) -> dict:
-    """
-    Compare our projected bonus from _calculate_fixture_bps against the
-    actual confirmed bonus (stats.bonus) from the live API.
-
-    Metrics:
-      - exact_match_rate: fraction of players where projected == actual
-      - mean_absolute_error: avg |projected - actual| across all players
-      - total_players: how many players we evaluated
-    """
-    players_by_id = {p["id"]: p for p in bootstrap["elements"]}
-    teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
-    live_elements = {el["id"]: el for el in live_data.get("elements", [])}
-
-    gw_fixtures = [f for f in fixtures if f.get("event") == gameweek]
-
-    # Build fixture -> player mapping
-    team_to_fixture: dict[int, int] = {}
-    for fix in gw_fixtures:
-        team_to_fixture[fix["team_h"]] = fix["id"]
-        team_to_fixture[fix["team_a"]] = fix["id"]
-
-    fixture_players: dict[int, set[int]] = defaultdict(set)
-    for pid in live_elements:
-        p = players_by_id.get(pid, {})
-        player_team = p.get("team")
-        if player_team and player_team in team_to_fixture:
-            fixture_players[team_to_fixture[player_team]].add(pid)
-
-    # Run BPS algorithm per fixture, collect projected bonus
-    all_projected: dict[int, int] = {}
-    for fix in gw_fixtures:
-        fid = fix["id"]
-        started = fix.get("started", False)
-        if not started:
-            continue
-        result = _calculate_fixture_bps(
-            fixture_id=fid,
-            fixture_player_ids=fixture_players.get(fid, set()),
-            live_elements=live_elements,
-            players_by_id=players_by_id,
-            teams=teams_by_id,
-        )
-        for pid, info in result["player_bonus"].items():
-            all_projected[pid] = info["projected_bonus"]
-
-    # Compare against actual bonus
-    exact_matches = 0
-    total_error = 0
-    total_compared = 0
-    mismatches = []
-
-    for pid, projected in all_projected.items():
-        el = live_elements.get(pid, {})
-        actual_bonus = el.get("stats", {}).get("bonus", 0)
-        mins = el.get("stats", {}).get("minutes", 0)
-
-        # Only compare players who actually played
-        if mins == 0:
-            continue
-
-        total_compared += 1
-        error = abs(projected - actual_bonus)
-        total_error += error
-
-        if projected == actual_bonus:
-            exact_matches += 1
-        elif projected > 0 or actual_bonus > 0:
-            # Only log interesting mismatches (where bonus was in play)
-            p = players_by_id.get(pid, {})
-            mismatches.append(
-                {
-                    "name": p.get("web_name", "?"),
-                    "projected": projected,
-                    "actual": actual_bonus,
-                    "error": error,
-                }
-            )
-
-    exact_rate = round(exact_matches / total_compared * 100, 1) if total_compared > 0 else 0
-    mae = round(total_error / total_compared, 3) if total_compared > 0 else 0
-
-    # Sort mismatches by error descending, keep top 5
-    mismatches.sort(key=lambda x: x["error"], reverse=True)
-
-    return {
-        "gameweek": gameweek,
-        "total_players": total_compared,
-        "exact_match_rate": exact_rate,
-        "mean_absolute_error": mae,
-        "exact_matches": exact_matches,
-        "top_mismatches": mismatches[:5],
-    }
-
-
-# ---------------------------------------------------------------------------
-# 4. Blank-GW detection backtest
+# 3. Blank-GW detection backtest
 # ---------------------------------------------------------------------------
 
 
@@ -512,20 +344,12 @@ def _print_report(results: dict) -> None:
     print(f"  Direction:                         {direction} (buys should outscore sells)")
     print(f"  GWs evaluated:                     {xfer['gws_evaluated']}")
 
-    # --- BPS ---
-    bps = results["bps_summary"]
-    print()
-    print("3. BPS ACCURACY")
-    print(thin)
-    print(f"  Exact match rate:                  {bps['exact_match_rate']}%")
-    print(f"  Mean absolute error:               {bps['mean_absolute_error']}")
-    print(f"  Total players evaluated:           {bps['total_players']}")
-    print(f"  GWs evaluated:                     {bps['gws_evaluated']}")
+    print("\nBPS unavailable before kickoff")
 
     # --- Blanks ---
     blanks = results["blanks_summary"]
     print()
-    print("4. BLANK-GW DETECTION")
+    print("3. BLANK-GW DETECTION")
     print(thin)
     print(f"  GWs with blanks:                   {blanks['gws_with_blanks']}")
     print(f"  Detection accuracy:                {blanks['accuracy']}%")
@@ -541,7 +365,6 @@ def _print_report(results: dict) -> None:
     hdr = (
         f"{'GW':>3}  {'Diff Avg':>8} {'Diff Hit%':>9} "
         f"{'Sell Pts':>8} {'Buy Pts':>8} {'Spread':>7} "
-        f"{'BPS Match%':>10} {'BPS MAE':>8} "
         f"{'Blanks':>6} {'BlankOK':>7}"
     )
     print(hdr)
@@ -549,15 +372,13 @@ def _print_report(results: dict) -> None:
 
     diff_gws = {r["gameweek"]: r for r in results["differentials_detail"]}
     xfer_gws = {r["gameweek"]: r for r in results["transfers_detail"]}
-    bps_gws = {r["gameweek"]: r for r in results["bps_detail"]}
     blank_gws = {r["gameweek"]: r for r in results["blanks_detail"]}
 
-    all_gws = sorted(set(diff_gws) | set(xfer_gws) | set(bps_gws) | set(blank_gws))
+    all_gws = sorted(set(diff_gws) | set(xfer_gws) | set(blank_gws))
 
     for gw in all_gws:
         d = diff_gws.get(gw, {})
         x = xfer_gws.get(gw, {})
-        b = bps_gws.get(gw, {})
         bl = blank_gws.get(gw, {})
 
         d_avg = f"{d.get('avg_points', 0):>8.1f}"
@@ -565,12 +386,10 @@ def _print_report(results: dict) -> None:
         x_sell = f"{x.get('avg_sell_points', 0):>8.1f}"
         x_buy = f"{x.get('avg_buy_points', 0):>8.1f}"
         x_spread = f"{x.get('buy_minus_sell', 0):>+7.1f}"
-        b_match = f"{b.get('exact_match_rate', 0):>9.1f}%"
-        b_mae = f"{b.get('mean_absolute_error', 0):>8.3f}"
         bl_n = f"{bl.get('num_blanking_teams', 0):>6}"
         bl_ok = "Y" if bl.get("detection_correct", True) else "N"
 
-        print(f"{gw:>3}  {d_avg} {d_hit} {x_sell} {x_buy} {x_spread} {b_match} {b_mae} {bl_n} {bl_ok:>7}")
+        print(f"{gw:>3}  {d_avg} {d_hit} {x_sell} {x_buy} {x_spread} {bl_n} {bl_ok:>7}")
 
     print(sep)
 
@@ -584,52 +403,27 @@ async def run_full_backtest(
     gw_start: int | None = None,
     gw_end: int | None = None,
 ) -> dict:
-    print("Fetching bootstrap data...")
-    bootstrap = await cached_bootstrap()
-    print("Fetching fixtures...")
-    fixtures = await cached_fixtures()
-
-    finished = get_finished_gameweeks(bootstrap)
+    replays = await load_replays(gw_start, gw_end)
+    finished = list(replays)
     if not finished:
-        print("No finished gameweeks found.")
-        return {"error": "No finished gameweeks"}
+        print("No finished gameweeks with valid predeadline snapshots and outcomes. Skipping.")
+        return {"error": "No eligible gameweeks", "gameweeks_tested": 0}
 
-    if gw_start is not None:
-        finished = [gw for gw in finished if gw >= gw_start]
-    if gw_end is not None:
-        finished = [gw for gw in finished if gw <= gw_end]
+    from scripts.evaluate_gw import _evaluate
 
-    if not finished:
-        print("No finished gameweeks in specified range.")
-        return {"error": "No finished gameweeks in range"}
-
-    print(f"Backtesting GW{finished[0]}--GW{finished[-1]} ({len(finished)} gameweeks)")
-    print()
-
-    # Fetch all live data
-    all_live: dict[int, dict] = {}
-    for gw in finished:
-        print(f"  Fetching live data for GW{gw}...", end=" ", flush=True)
-        live = await cached_live_points(gw)
-        all_live[gw] = live
-        print("OK")
-
-    print()
-    print("Running backtests...")
-    print()
-
-    # --- Run all 4 categories ---
+    captain_results = []
     diff_results = []
     xfer_results = []
-    bps_results = []
     blank_results = []
 
     for gw in finished:
-        live = all_live[gw]
+        bootstrap, live = replays[gw]
+        fixtures = bootstrap["fixtures"]
 
+        if evaluation := _evaluate(gw, bootstrap, live):
+            captain_results.append(evaluation)
         diff_results.append(backtest_differentials_gw(bootstrap, fixtures, live, gw))
         xfer_results.append(backtest_transfers_gw(bootstrap, fixtures, live, gw))
-        bps_results.append(backtest_bps_gw(bootstrap, fixtures, live, gw))
         blank_results.append(backtest_blanks_gw(bootstrap, fixtures, live, gw))
 
     # --- Aggregate summaries ---
@@ -664,18 +458,7 @@ async def run_full_backtest(
         "gws_evaluated": len(xfer_with_data),
     }
 
-    # BPS
-    bps_with_data = [r for r in bps_results if r["total_players"] > 0]
-    bps_summary = {
-        "exact_match_rate": round(sum(r["exact_match_rate"] for r in bps_with_data) / len(bps_with_data), 1)
-        if bps_with_data
-        else 0,
-        "mean_absolute_error": round(sum(r["mean_absolute_error"] for r in bps_with_data) / len(bps_with_data), 3)
-        if bps_with_data
-        else 0,
-        "total_players": sum(r["total_players"] for r in bps_with_data),
-        "gws_evaluated": len(bps_with_data),
-    }
+    bps_summary = {"gws_evaluated": 0, "reason": "BPS requires in-match data"}
 
     # Blanks
     gws_with_blanks = sum(1 for r in blank_results if r["num_blanking_teams"] > 0)
@@ -689,15 +472,18 @@ async def run_full_backtest(
     }
 
     result = {
+        "season": bootstrap["season"],
         "gw_range": f"GW{finished[0]}--GW{finished[-1]}",
         "gameweeks_tested": len(finished),
+        "captain_detail": captain_results,
+        "transfer_scope": "Position ranking diagnostic only. No manager budget or squad simulation.",
         "differentials_summary": diff_summary,
         "transfers_summary": xfer_summary,
+        "bps_detail": [],
         "bps_summary": bps_summary,
         "blanks_summary": blanks_summary,
         "differentials_detail": diff_results,
         "transfers_detail": xfer_results,
-        "bps_detail": bps_results,
         "blanks_detail": blank_results,
     }
 
@@ -732,7 +518,7 @@ def parse_args() -> argparse.Namespace:
         "--clear-cache",
         action="store_true",
         default=False,
-        help="Clear the backtest API cache before running.",
+        help="Compatibility flag. Replay always bypasses caches.",
     )
     return parser.parse_args()
 
@@ -749,12 +535,6 @@ def parse_gw_range(s: str) -> tuple[int | None, int | None]:
 
 def main() -> None:
     args = parse_args()
-
-    if args.clear_cache and CACHE_DIR.exists():
-        import shutil
-
-        shutil.rmtree(CACHE_DIR)
-        print("Backtest cache cleared.\n")
 
     gw_start = None
     gw_end = None

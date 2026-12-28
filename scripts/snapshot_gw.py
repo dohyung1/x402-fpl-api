@@ -1,192 +1,141 @@
-"""
-GW Snapshot — capture player stats before each gameweek deadline.
-
-Saves a snapshot of bootstrap-static data (all player stats, team info,
-event deadlines) so the rolling weight optimizer can backtest against
-historical per-GW form, ep_next, ppg, etc. — not just today's values.
-
-Usage:
-    python scripts/snapshot_gw.py              # snapshot next GW
-    python scripts/snapshot_gw.py --gw 31      # snapshot specific GW
-    python scripts/snapshot_gw.py --backfill   # save current data as latest finished GW
-
-Run before each GW deadline (e.g., via cron or /loop).
-The snapshot captures the state of all player stats AT THAT POINT IN TIME,
-which is what managers see when making captain/transfer decisions.
-"""
+"""Capture deadline snapshots by default. Use --post-gw for checked results."""
 
 import argparse
 import asyncio
 import json
+import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.fpl_client import get_bootstrap, get_fixtures  # noqa: E402
+from app.replay import load_snapshot  # noqa: E402
 
 SNAPSHOT_DIR = PROJECT_ROOT / "data" / "snapshots"
+REPORT_DIR = PROJECT_ROOT / "data" / "backtests"
 
 
-def snapshot_path(gw: int) -> Path:
-    return SNAPSHOT_DIR / f"gw{gw}.json"
+def deadline(event: dict) -> datetime:
+    return datetime.fromisoformat(event["deadline_time"]).astimezone(UTC)
 
 
-async def take_snapshot(gw: int | None = None, backfill: bool = False) -> Path:
-    """
-    Capture and save a GW snapshot.
+def season_start(events: list[dict]) -> str:
+    return str(min(map(deadline, events)).year)
 
-    If gw is None, auto-detects the next upcoming gameweek.
-    If backfill is True, saves as the latest finished GW (useful for
-    bootstrapping the system mid-season).
-    """
+
+def snapshot_path(season: str, gw: int) -> Path:
+    return SNAPSHOT_DIR / season / f"gw_{gw:02d}.json"
+
+
+def in_window(event: dict, now: datetime) -> bool:
+    return not event.get("finished") and now < deadline(event) <= now + timedelta(days=1)
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as tmp:
+        json.dump(data, tmp, separators=(",", ":"))
+    Path(tmp.name).replace(path)
+
+
+async def take_snapshot(gw: int | None = None, backfill: bool = False) -> Path | None:
     bootstrap = await get_bootstrap()
-    fixtures = await get_fixtures()
-
-    events = bootstrap.get("events", [])
-
-    if gw is not None:
-        target_gw = gw
-    elif backfill:
-        # Find the latest finished GW
-        finished = [e for e in events if e.get("finished")]
-        if not finished:
-            print("No finished gameweeks found.")
-            sys.exit(1)
-        target_gw = max(e["id"] for e in finished)
+    events = bootstrap["events"]
+    now = datetime.now(UTC)
+    candidates = [e for e in events if gw is None or e["id"] == gw]
+    if gw is not None and not candidates:
+        raise ValueError(f"Unknown gameweek {gw}")
+    if backfill:
+        target = max((e for e in candidates if e.get("finished")), key=deadline, default=None)
     else:
-        # Find the next upcoming GW (not finished, not started or is_current)
-        upcoming = [e for e in events if not e.get("finished")]
-        if not upcoming:
-            print("No upcoming gameweeks found.")
-            sys.exit(1)
-        target_gw = min(e["id"] for e in upcoming)
+        target = min((e for e in candidates if in_window(e, now)), key=deadline, default=None)
+    if target is None:
+        print("No eligible gameweek for capture.")
+        return None
 
-    # Check if snapshot already exists
-    path = snapshot_path(target_gw)
-    if path.exists():
-        print(f"Snapshot for GW{target_gw} already exists at {path}")
-        print("Use --gw N to overwrite a specific GW, or skip.")
+    season = season_start(events)
+    path = snapshot_path(season, target["id"])
+    if backfill and path.exists():
+        print(f"Preserving existing snapshot {path}")
         return path
 
-    # Build compact snapshot — only the fields we need for weight optimization
-    # Full bootstrap is ~4MB; we store ~500KB of relevant data
-    player_fields = [
-        "id",
-        "web_name",
-        "first_name",
-        "second_name",
-        "team",
-        "element_type",
-        "form",
-        "points_per_game",
-        "ep_next",
-        "ep_this",
-        "total_points",
-        "minutes",
-        "starts",
-        "expected_goals",
-        "expected_assists",
-        "expected_goal_involvements",
-        "expected_goals_conceded",
-        "expected_goals_conceded_per_90",
-        "ict_index",
-        "influence",
-        "creativity",
-        "threat",
-        "bonus",
-        "bps",
-        "goals_scored",
-        "assists",
-        "clean_sheets",
-        "now_cost",
-        "selected_by_percent",
-        "status",
-        "chance_of_playing_next_round",
-        "penalties_order",
-        "corners_and_indirect_freekicks_order",
-        "direct_freekicks_order",
-        "transfers_in_event",
-        "transfers_out_event",
-    ]
+    fixtures = await get_fixtures()
+    captured = datetime.now(UTC)
+    if not backfill and not in_window(target, captured):
+        print("Deadline passed during capture.")
+        return None
+    if path.exists():
+        previous = json.loads(path.read_text())
+        if not previous["backfill"] and datetime.fromisoformat(previous["captured_at"]) >= captured:
+            return path
 
-    players = []
-    for p in bootstrap.get("elements", []):
-        player_data = {k: p.get(k) for k in player_fields}
-        players.append(player_data)
-
-    teams = []
-    for t in bootstrap.get("teams", []):
-        teams.append(
-            {
-                "id": t["id"],
-                "name": t.get("name"),
-                "short_name": t.get("short_name"),
-                "strength": t.get("strength"),
-                "strength_overall_home": t.get("strength_overall_home"),
-                "strength_overall_away": t.get("strength_overall_away"),
-                "strength_attack_home": t.get("strength_attack_home"),
-                "strength_attack_away": t.get("strength_attack_away"),
-                "strength_defence_home": t.get("strength_defence_home"),
-                "strength_defence_away": t.get("strength_defence_away"),
-            }
-        )
-
-    # GW event metadata
-    target_event = next((e for e in events if e["id"] == target_gw), {})
-
-    snapshot = {
-        "gameweek": target_gw,
-        "captured_at": datetime.now(timezone.utc).isoformat(),
-        "is_backfill": backfill,
-        "event": {
-            "id": target_event.get("id"),
-            "deadline_time": target_event.get("deadline_time"),
-            "finished": target_event.get("finished", False),
-            "data_checked": target_event.get("data_checked", False),
+    save_json(
+        path,
+        {
+            "season": season,
+            "gameweek": target["id"],
+            "deadline_time": target["deadline_time"],
+            "captured_at": captured.isoformat(),
+            "backfill": backfill,
+            "elements": bootstrap["elements"],
+            "teams": bootstrap["teams"],
+            "events": events,
+            "fixtures": fixtures,
         },
-        "players": players,
-        "teams": teams,
-        "fixture_count": len([f for f in fixtures if f.get("event") == target_gw]),
-    }
-
-    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(snapshot, f)
-
-    size_kb = path.stat().st_size / 1024
-    print(f"Snapshot saved: GW{target_gw} → {path} ({size_kb:.0f} KB)")
-    print(f"  Players: {len(players)}")
-    print(f"  Teams: {len(teams)}")
-    print(f"  Captured at: {snapshot['captured_at']}")
-    if backfill:
-        print(f"  (backfill — using current stats as GW{target_gw} snapshot)")
-
+    )
+    print(f"Saved {path}")
     return path
 
 
-async def backfill_all_finished() -> list[Path]:
-    """
-    Save current data as a snapshot for the latest finished GW.
+async def process_finished(gw: int | None = None) -> None:
+    """A validated, season-specific report doubles as the completion marker."""
+    events = (await get_bootstrap())["events"]
+    if not events:
+        return
+    season = season_start(events)
+    for event in events:
+        number = event["id"]
+        if gw is not None and gw != number:
+            continue
+        if not (event.get("finished") and event.get("data_checked")):
+            continue
+        report = REPORT_DIR / season / f"gw_{number:02d}.json"
+        if report.exists():
+            continue
+        if not snapshot_path(season, number).exists() or load_snapshot(season, number, deadline(event)) is None:
+            continue
+        output = PROJECT_ROOT / "data" / "backtest_full.json"
+        previous = output.stat().st_mtime_ns if output.exists() else None
+        subprocess.run(
+            ["uv", "run", "python", "scripts/backtest_full.py", "--gameweeks", str(number)],
+            cwd=PROJECT_ROOT,
+            check=True,
+        )
+        # The backtest CLI can exit zero without producing a new report.
+        if not output.exists() or output.stat().st_mtime_ns == previous:
+            raise RuntimeError(f"Missing fresh report for GW{number}")
+        result = json.loads(output.read_text())
+        if result.get("gw_range") != f"GW{number}--GW{number}" or result.get("gameweeks_tested") != 1:
+            raise RuntimeError(f"Unexpected report for GW{number}")
+        save_json(report, result)
+        print(f"Saved {report}")
 
-    We can only backfill ONE snapshot (the current state), not reconstruct
-    past GWs. But this bootstraps the system so future snapshots build on it.
-    """
-    return [await take_snapshot(backfill=True)]
 
-
-def main():
-    parser = argparse.ArgumentParser(description="Capture GW snapshot for rolling weight optimization.")
-    parser.add_argument("--gw", type=int, default=None, help="Specific gameweek to snapshot")
-    parser.add_argument("--backfill", action="store_true", help="Save current data as latest finished GW")
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gw", type=int, help="Limit to one gameweek without bypassing eligibility")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--backfill", action="store_true", help="Label current data as a finished GW backfill")
+    mode.add_argument("--post-gw", action="store_true", help="Backtest unprocessed finished and checked weeks")
     args = parser.parse_args()
-
-    if args.backfill:
-        asyncio.run(backfill_all_finished())
+    if args.post_gw:
+        asyncio.run(process_finished(args.gw))
     else:
-        asyncio.run(take_snapshot(gw=args.gw))
+        asyncio.run(take_snapshot(args.gw, args.backfill))
 
 
 if __name__ == "__main__":

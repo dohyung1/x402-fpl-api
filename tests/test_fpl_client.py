@@ -176,21 +176,21 @@ class TestManagerStatus:
         result = await get_manager_status(12345, bs)
         assert result["free_transfers"] == 1
 
-    async def test_wildcard_resets_to_one(self):
-        """Wildcard this GW -> free_transfers reset to 1."""
+    async def test_wildcard_preserves_saved_transfers(self):
         bs = _bootstrap(current_id=20, next_id=21)
-        self.mock_picks.return_value = _picks_data(event_transfers=0)
+        self.mock_picks.return_value = _picks_data(event_transfers=8)
+        self.history_data["current"] = [{"event": 19, "event_transfers": 0}]
         self.history_data["chips"] = [{"name": "wildcard", "event": 20}]
         result = await get_manager_status(12345, bs)
-        assert result["free_transfers"] == 1
+        assert result["free_transfers"] == 2
 
-    async def test_freehit_resets_to_one(self):
-        """Free hit this GW -> free_transfers reset to 1."""
+    async def test_freehit_preserves_saved_transfers(self):
         bs = _bootstrap(current_id=20, next_id=21)
-        self.mock_picks.return_value = _picks_data(event_transfers=0)
+        self.mock_picks.return_value = _picks_data(event_transfers=8)
+        self.history_data["current"] = [{"event": 19, "event_transfers": 0}]
         self.history_data["chips"] = [{"name": "freehit", "event": 20}]
         result = await get_manager_status(12345, bs)
-        assert result["free_transfers"] == 1
+        assert result["free_transfers"] == 2
 
     async def test_bank_converted_to_millions(self):
         """Bank value should be divided by 10 to get millions."""

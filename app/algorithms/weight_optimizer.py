@@ -9,30 +9,15 @@ The optimizer runs a grid search over weight space, scoring each combo
 by how well it would have ranked the actual top scorers. Weights that
 produce picks matching actual high scorers get boosted.
 
-This replaces static hand-tuned weights with data-driven weights that
-adapt to the current season's patterns — e.g., if home advantage has
-been weak this season, the home weight decreases automatically.
-
-Usage:
-    # From captain.py at startup:
-    from app.algorithms.weight_optimizer import get_optimized_weights
-    weights = get_optimized_weights()  # returns WEIGHTS dict or None
-
-    # From CLI:
-    python -m app.algorithms.weight_optimizer
+Run explicitly with python -m app.algorithms.weight_optimizer.
 """
 
-import json
+import asyncio
 import logging
-import time
-from pathlib import Path
+
+from app.replay import load_replays
 
 logger = logging.getLogger(__name__)
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-SNAPSHOT_DIR = PROJECT_ROOT / "data" / "snapshots"
-LIVE_CACHE_DIR = PROJECT_ROOT / "data" / "backtest_cache"
-OPTIMIZED_WEIGHTS_PATH = PROJECT_ROOT / "data" / "optimized_weights.json"
 
 # How many recent GWs to optimize over (rolling window)
 ROLLING_WINDOW = 8
@@ -40,9 +25,6 @@ ROLLING_WINDOW = 8
 # Weight search space: each weight is tried at these multipliers of the base value
 # Coarse grid keeps search fast (~3^10 = 59K combos, pruned to ~1K)
 SEARCH_MULTIPLIERS = [0.5, 1.0, 1.5]
-
-# Cache optimized weights for this long (seconds)
-WEIGHTS_CACHE_TTL = 3600  # 1 hour
 
 # Base weights (v3.0) — the optimizer adjusts these
 # Note: home and fdr are now multiplicative (fixture multiplier), not additive
@@ -66,24 +48,6 @@ BASE_WEIGHTS = {
 
 # Only optimize these weights (the others are too small or binary to tune)
 TUNABLE_WEIGHTS = ["ppg", "form", "home", "fdr", "xg90", "xa90", "ep_next", "bonus_pg"]
-
-
-def _load_snapshot(gw: int) -> dict | None:
-    """Load a GW snapshot if it exists."""
-    path = SNAPSHOT_DIR / f"gw{gw}.json"
-    if not path.exists():
-        return None
-    with open(path) as f:
-        return json.load(f)
-
-
-def _load_live_data(gw: int) -> dict | None:
-    """Load live GW data from backtest cache."""
-    path = LIVE_CACHE_DIR / f"live_gw{gw}.json"
-    if not path.exists():
-        return None
-    with open(path) as f:
-        return json.load(f)
 
 
 def _normalize(value: float, low: float, high: float) -> float:
@@ -169,7 +133,7 @@ def _score_player_with_weights(player: dict, fixtures: list[dict] | None, weight
     return score
 
 
-def _build_fixture_map_from_cache(fixtures_data: list, gameweek: int) -> dict[int, list[dict]]:
+def _build_fixture_map(fixtures_data: list, gameweek: int) -> dict[int, list[dict]]:
     """Build fixture map from raw fixtures data (no team strength blending — optimizer uses raw FDR)."""
     fixture_map: dict[int, list[dict]] = {}
     for fix in fixtures_data:
@@ -196,9 +160,7 @@ def _build_fixture_map_from_cache(fixtures_data: list, gameweek: int) -> dict[in
 
 def _evaluate_weights(
     weights: dict,
-    snapshots: dict[int, dict],
-    live_data: dict[int, dict],
-    fixtures_data: list,
+    replays: dict[int, tuple[dict, dict]],
 ) -> float:
     """
     Score a weight set by how well it picks captains across multiple GWs.
@@ -213,13 +175,8 @@ def _evaluate_weights(
     """
     total_points = 0
 
-    for gw, snapshot in snapshots.items():
-        live = live_data.get(gw)
-        if not live:
-            continue
-
-        # Build fixture map for this GW
-        fixture_map = _build_fixture_map_from_cache(fixtures_data, gw)
+    for gw, (snapshot, live) in replays.items():
+        fixture_map = _build_fixture_map(snapshot["fixtures"], gw)
 
         # Build actual points lookup
         actual_points = {}
@@ -227,7 +184,7 @@ def _evaluate_weights(
             actual_points[entry["id"]] = entry["stats"]["total_points"]
 
         # Score all players using snapshot data (historical stats at that point)
-        players = snapshot.get("players", [])
+        players = snapshot["elements"]
         best_score = -999
         best_player_id = None
 
@@ -248,51 +205,15 @@ def _evaluate_weights(
 def optimize_weights(
     max_gws: int = ROLLING_WINDOW,
 ) -> dict | None:
-    """
-    Find the best weight set over the last N finished GWs.
-
-    Requires:
-    - GW snapshots in data/snapshots/gwN.json
-    - Live data in data/backtest_cache/live_gwN.json
-    - Fixtures data in data/backtest_cache/fixtures.json
-
-    Returns optimized weights dict, or None if insufficient data.
-    """
-    # Load fixtures
-    fixtures_path = LIVE_CACHE_DIR / "fixtures.json"
-    if not fixtures_path.exists():
-        logger.warning("No fixtures cache found at %s", fixtures_path)
+    """Explicit analysis of finished rounds. Never invoked on import."""
+    replays = asyncio.run(load_replays(limit=max_gws))
+    if len(replays) < 3:
+        logger.info("Need at least three eligible gameweeks to optimize.")
         return None
-
-    with open(fixtures_path) as f:
-        fixtures_data = json.load(f)
-
-    # Find available GW snapshots (in reverse order — most recent first)
-    available_gws = []
-    for gw in range(38, 0, -1):
-        snapshot = _load_snapshot(gw)
-        live = _load_live_data(gw)
-        if snapshot and live:
-            available_gws.append(gw)
-        if len(available_gws) >= max_gws:
-            break
-
-    if len(available_gws) < 3:
-        logger.info("Only %d GW snapshots available (need ≥3 for optimization)", len(available_gws))
-        return None
-
-    logger.info("Optimizing weights over GW%s (last %d GWs)", available_gws, len(available_gws))
-
-    # Load all data
-    snapshots = {}
-    live_data = {}
-    for gw in available_gws:
-        snapshots[gw] = _load_snapshot(gw)
-        live_data[gw] = _load_live_data(gw)
 
     # Baseline score with current weights
-    base_score = _evaluate_weights(BASE_WEIGHTS, snapshots, live_data, fixtures_data)
-    logger.info("Base weights score: %d captain points over %d GWs", base_score, len(available_gws))
+    base_score = _evaluate_weights(BASE_WEIGHTS, replays)
+    logger.info("Base weights score: %d captain points over %d GWs", base_score, len(replays))
 
     # Grid search over tunable weights
     # For efficiency, we search one weight at a time (coordinate descent)
@@ -306,7 +227,7 @@ def optimize_weights(
         for mult in [0.3, 0.5, 0.7, 1.0, 1.3, 1.5, 2.0]:
             trial = dict(best_weights)
             trial[weight_name] = BASE_WEIGHTS[weight_name] * mult
-            score = _evaluate_weights(trial, snapshots, live_data, fixtures_data)
+            score = _evaluate_weights(trial, replays)
             if score > best_score:
                 best_score = score
                 best_mult = mult
@@ -325,7 +246,7 @@ def optimize_weights(
                     trial = dict(best_weights)
                     trial[w1] = round(BASE_WEIGHTS[w1] * m1, 3)
                     trial[w2] = round(BASE_WEIGHTS[w2] * m2, 3)
-                    score = _evaluate_weights(trial, snapshots, live_data, fixtures_data)
+                    score = _evaluate_weights(trial, replays)
                     if score > best_score:
                         best_score = score
                         best_weights[w1] = trial[w1]
@@ -337,75 +258,19 @@ def optimize_weights(
         best_score,
         base_score,
         improvement,
-        len(available_gws),
+        len(replays),
     )
 
     return best_weights
 
 
 def get_optimized_weights() -> dict | None:
-    """
-    Get optimized weights, using cache if fresh enough.
-
-    Returns the optimized weight dict, or None if:
-    - No snapshots available
-    - Cache is fresh and unchanged
-    - Optimization produced no improvement
-    """
-    # Check cache
-    if OPTIMIZED_WEIGHTS_PATH.exists():
-        with open(OPTIMIZED_WEIGHTS_PATH) as f:
-            cached = json.load(f)
-        age = time.time() - cached.get("optimized_at_epoch", 0)
-        if age < WEIGHTS_CACHE_TTL:
-            return cached.get("weights")
-
-    # Run optimization
-    weights = optimize_weights()
-    if weights is None:
-        return None
-
-    # Save cache
-    cache_data = {
-        "weights": weights,
-        "optimized_at_epoch": time.time(),
-        "base_weights": BASE_WEIGHTS,
-        "rolling_window": ROLLING_WINDOW,
-    }
-    OPTIMIZED_WEIGHTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(OPTIMIZED_WEIGHTS_PATH, "w") as f:
-        json.dump(cache_data, f, indent=2)
-
-    return weights
+    """Import-time captain scoring has no verified cutoff. Use fixed defaults."""
+    return None
 
 
 if __name__ == "__main__":
-    import sys
-
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-
-    print("Rolling Weight Optimizer")
-    print("=" * 60)
-
-    # Check available data
-    snapshot_count = 0
-    live_count = 0
-    for gw in range(1, 39):
-        if (SNAPSHOT_DIR / f"gw{gw}.json").exists():
-            snapshot_count += 1
-        if (LIVE_CACHE_DIR / f"live_gw{gw}.json").exists():
-            live_count += 1
-
-    print(f"GW snapshots available: {snapshot_count}")
-    print(f"Live data cached: {live_count}")
-    print()
-
-    if snapshot_count < 3:
-        print("Need at least 3 GW snapshots to optimize.")
-        print("Run: python scripts/snapshot_gw.py --backfill")
-        print("Then capture snapshots before each future GW deadline.")
-        sys.exit(0)
-
     weights = optimize_weights()
     if weights:
         print("\nOptimized weights:")

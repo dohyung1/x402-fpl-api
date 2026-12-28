@@ -2,39 +2,12 @@
 Unit tests for MCP server tool input validation.
 
 Tests that bad inputs are caught and return isError *before* hitting any
-algorithm code.  All algorithm imports are mocked so no FPL API calls are made.
+algorithm code.  No FPL API calls are needed.
 """
-
-import sys
-from unittest.mock import MagicMock
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Mock every algorithm / client module so importing mcp_server never triggers
-# real network calls or missing-dependency errors.
-# ---------------------------------------------------------------------------
-_ALGO_MODULES = [
-    "app",
-    "app.algorithms",
-    "app.algorithms.captain",
-    "app.algorithms.differentials",
-    "app.algorithms.fixtures",
-    "app.algorithms.prices",
-    "app.algorithms.transfers",
-    "app.algorithms.compare",
-    "app.algorithms.live",
-    "app.algorithms.hit_analyzer",
-    "app.algorithms.chips",
-    "app.algorithms.scout",
-    "app.fpl_client",
-    "app.models",
-]
-
-for mod in _ALGO_MODULES:
-    sys.modules.setdefault(mod, MagicMock())
-
-from mcp_server import (  # noqa: E402
+from mcp_server import (
     _error,
     _validate_gameweek,
     _validate_team_id,
@@ -93,11 +66,7 @@ class TestValidateTeamId:
         assert _validate_team_id("abc") is not None  # type: ignore[arg-type]
 
     def test_non_int_bool(self):
-        # bool is a subclass of int in Python, but True == 1 so it passes
-        # the isinstance check.  Document the behaviour either way.
-        result = _validate_team_id(True)  # type: ignore[arg-type]
-        # True is int(1) so it should be valid
-        assert result is None
+        assert _validate_team_id(True) is None
 
 
 # ── _validate_gameweek() ──────────────────────────────────────────────────
