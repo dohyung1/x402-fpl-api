@@ -282,3 +282,17 @@ class TestTransferSuggestions:
     async def test_negative_team_id(self):
         result = await transfer_suggestions(team_id=-1)
         assert _is_error(result)
+
+
+async def test_directory_annotations_over_mcp():
+    from mcp.client import Client
+
+    from mcp_server import mcp
+
+    async with Client(mcp) as client:
+        tools = (await client.list_tools()).tools
+    assert "chip_strategy" in {tool.name for tool in tools}
+    for tool in tools:
+        assert tool.annotations.read_only_hint is True, tool.name
+        assert tool.annotations.destructive_hint is False, tool.name
+        assert tool.annotations.open_world_hint is True, tool.name
