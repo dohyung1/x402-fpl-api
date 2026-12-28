@@ -47,3 +47,17 @@ jobs:
 
       - name: Check formatting
         run: uv run ruff format --check .
+
+  wheel-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify a fresh installation without the development lockfile
+        run: |
+          uv lock --check
+          uv build
+          uv venv --python 3.12 "$RUNNER_TEMP/clean"
+          uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          clean/bin/python -I -c 'import asyncio, mcp_server; assert asyncio.run(mcp_server.mcp.list_tools())'
