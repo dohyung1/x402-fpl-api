@@ -1,22 +1,15 @@
-"""
-League Win Probability Analyzer.
-
-Answers: "Who is going to win this league?" without requiring the user's team ID.
-
-For each top manager, calculates a win probability based on:
-- Points gap from leader (biggest factor — diminishing returns)
-- Squad quality (aggregate form + fixture difficulty of starting XI)
-- Chips remaining (unused chips = potential points boost)
-- Recent momentum (trend over last 5 GWs vs league average)
-- Gameweeks remaining (more GWs = more uncertainty = more chances to catch up)
-"""
+"""Experimental Monte Carlo estimates for classic league points standings."""
 
 import asyncio
+import math
+import random
+from statistics import mean, stdev
 
 from app.algorithms import INJURY_STATUSES
 from app.algorithms.captain import _build_fixture_map
 from app.fpl_client import (
     get_bootstrap,
+    get_chips_remaining,
     get_current_gameweek,
     get_fixtures,
     get_league_standings,
@@ -25,359 +18,256 @@ from app.fpl_client import (
     get_team_picks,
 )
 
-# Max managers to analyze in detail (fetching squad/history is expensive)
 MAX_ANALYZED = 10
+MAX_SIMULATIONS = 20_000
+DEFAULT_SIMULATIONS = 5_000
+# Illustrative incremental points, not fitted estimates. Only one chip per deadline.
+CHIP_POINTS = {"bboost": 10, "3xc": 5, "freehit": 6, "wildcard": 4}
 
 
-async def analyze_league(league_id: int) -> dict:
-    """
-    Full league analysis with win probability for each top manager.
-
-    Fetches standings, then for each top manager: squad, chips, GW history.
-    Calculates a composite win probability score.
-    """
-    bootstrap, fixtures, standings_data = await asyncio.gather(
-        get_bootstrap(),
-        get_fixtures(),
-        get_league_standings(league_id),
-    )
-
-    current_gw = get_current_gameweek(bootstrap)
-    next_gw = get_next_gameweek(bootstrap)
-    players_by_id = {p["id"]: p for p in bootstrap["elements"]}
-
-    # Determine if current GW is finished
-    current_event = next((gw for gw in bootstrap["events"] if gw["id"] == current_gw), {})
-    planning_gw = next_gw if current_event.get("finished") else current_gw
-
-    # How many GWs left
-    finished_gws = sum(1 for e in bootstrap["events"] if e.get("finished"))
-    gws_remaining = 38 - finished_gws
-
-    league_info = standings_data.get("league", {})
-    standings = standings_data.get("standings", {}).get("results", [])
-
-    if not standings:
-        return {"league_id": league_id, "error": "League not found or has no standings."}
-
-    # Analyze top N managers
-    top_managers = standings[:MAX_ANALYZED]
-    leader_points = top_managers[0]["total"] if top_managers else 0
-
-    # Fetch squad picks and history for all top managers concurrently
-    picks_tasks = [get_team_picks(m["entry"], current_gw) for m in top_managers]
-    history_tasks = [get_team_history(m["entry"]) for m in top_managers]
-    all_results = await asyncio.gather(*picks_tasks, *history_tasks, return_exceptions=True)
-
-    all_picks = all_results[: len(top_managers)]
-    all_histories = all_results[len(top_managers) :]
-
-    # Build fixture map for upcoming GW
-    teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
-    fixture_map = _build_fixture_map(fixtures, planning_gw, teams_by_id=teams_by_id)
-
-    # Calculate raw scores for each manager
-    manager_analyses = []
-    for i, manager in enumerate(top_managers):
-        picks_data = all_picks[i]
-        history_data = all_histories[i]
-
-        if isinstance(picks_data, Exception) or isinstance(history_data, Exception):
-            manager_analyses.append(
-                {
-                    "manager_name": manager["player_name"],
-                    "team_name": manager["entry_name"],
-                    "team_id": manager["entry"],
-                    "rank": manager["rank"],
-                    "total_points": manager["total"],
-                    "points_from_leader": manager["total"] - leader_points,
-                    "win_probability": None,
-                    "error": "Could not fetch squad data",
-                }
-            )
+def _history_stats(history, events):
+    """Shrink net scores relative to each week's average toward an average manager."""
+    scores = []
+    recent = []
+    finished = [gw for gw, event in events.items() if event.get("finished")]
+    last = max(finished, default=0)
+    for row in history.get("current") or []:
+        gw = row.get("event")
+        if gw not in finished or row.get("points") is None:
             continue
-
-        entry_history = picks_data.get("entry_history", {})
-        picks = picks_data.get("picks", [])
-        history_current = history_data.get("current", [])
-        chips = history_data.get("chips", [])
-
-        # --- Factor 1: Points gap ---
-        points_gap = manager["total"] - leader_points  # negative = behind
-
-        # --- Factor 2: Squad quality (form + fixture ease of starting XI) ---
-        squad_quality = _calculate_squad_quality(picks, players_by_id, fixture_map)
-
-        # --- Factor 3: Chips remaining ---
-        chips_remaining = _get_chips_remaining(chips, current_gw)
-
-        # --- Factor 4: Recent momentum (last 5 GWs) ---
-        momentum = _calculate_momentum(history_current, current_gw)
-
-        # --- Factor 5: Bank balance ---
-        bank = entry_history.get("bank", 0) / 10
-
-        # --- Factor 6: Team value ---
-        team_value = _calculate_team_value(picks, players_by_id)
-
-        # --- Factor 7: Squad health (injuries/doubts) ---
-        injury_count = sum(
-            1
-            for p in picks
-            if p["position"] <= 11 and players_by_id.get(p["element"], {}).get("status") in INJURY_STATUSES
-        )
-
-        manager_analyses.append(
-            {
-                "manager_name": manager["player_name"],
-                "team_name": manager["entry_name"],
-                "team_id": manager["entry"],
-                "rank": manager["rank"],
-                "total_points": manager["total"],
-                "gw_points": manager["event_total"],
-                "points_from_leader": points_gap,
-                "squad_quality": round(squad_quality, 1),
-                "chips_remaining": chips_remaining,
-                "momentum_last_5gw": round(momentum, 1),
-                "bank": round(bank, 1),
-                "team_value": round(team_value, 1),
-                "injured_starters": injury_count,
-                "_raw_score": 0.0,  # calculated below
-            }
-        )
-
-    # Calculate win probabilities from raw scores
-    _calculate_win_probabilities(manager_analyses, gws_remaining)
-
-    # Build narrative insights
-    insights = _build_insights(manager_analyses, gws_remaining)
-
+        net = row["points"] - (row.get("event_transfers_cost") or 0)
+        scores.append(net - (events[gw].get("average_entry_score") or 50))
+        if gw > last - 5:
+            recent.append(net)
+    # Ten prior weeks of zero advantage and 12 points of weekly variation.
+    n = len(scores)
+    spread = stdev(scores) if n > 1 else 12
     return {
-        "league_id": league_id,
-        "league_name": league_info.get("name", "Unknown"),
-        "total_managers": len(standings),
-        "gameweek": planning_gw,
-        "gameweeks_remaining": gws_remaining,
-        "analyzed_top": len(manager_analyses),
-        "managers": manager_analyses,
-        "insights": insights,
+        "history_weeks": n,
+        "momentum_last_5gw": round(mean(recent), 1) if recent else None,
+        "weekly_edge": round(max(-8, min(8, sum(scores) / (n + 10))), 2),
+        "weekly_sd": round(max(7, min(22, (n * spread + 120) / (n + 10))), 2),
     }
 
 
-def _calculate_squad_quality(
-    picks: list[dict],
-    players_by_id: dict,
-    fixture_map: dict,
-) -> float:
+def _squad_stats(data, players, fixture_map):
+    picks = data.get("picks") or []
+    starters = [p for p in picks if 1 <= (p.get("position") or 0) <= 11 and p.get("element") in players]
+    quality = 0.0
+    injured = 0
+    for pick in starters:
+        player = players[pick["element"]]
+        ppg = float(player.get("points_per_game") or player.get("form") or 0)
+        form = float(player.get("form") or 0)
+        games = fixture_map.get(player.get("team"), [])
+        ease = sum(1 + (3 - game["fdr"]) * 0.1 for game in games) if fixture_map else 1
+        available = 1.0
+        if player.get("status") in INJURY_STATUSES:
+            injured += 1
+            chance = player.get("chance_of_playing_next_round")
+            available = chance / 100 if chance is not None else 0.5
+        quality += (ppg + form) / 2 * ease * available * (2 if pick.get("is_captain") else 1)
+    bank = (data.get("entry_history") or {}).get("bank")
+    return {
+        "squad_quality": round(quality, 1) if len(starters) == 11 else None,
+        "injured_starters": injured if starters else None,
+        "bank": bank / 10 if bank is not None else None,
+        "team_value": sum(players[p["element"]].get("now_cost", 0) for p in picks) / 10
+        if picks and all(p.get("element") in players for p in picks)
+        else None,
+    }
+
+
+def _simulate(managers, weeks, deadlines, simulations, seed):
+    """Sample summed independent weekly residuals in one draw per manager and trial.
+
+    A common league-wide scoring baseline cancels from ranks. Squad strength
+    affects only the next deadline as future transfers are unknown.
     """
-    Score squad quality based on form and fixture ease of the starting XI.
-
-    Higher = better squad. Range roughly 0-100.
-    """
-    total = 0.0
-    for pick in picks:
-        if pick["position"] > 11:
-            continue  # bench
-        p = players_by_id.get(pick["element"], {})
-        form = float(p.get("form") or 0)
-        ppg = float(p.get("points_per_game") or 0)
-
-        # Fixture ease: lower FDR = better
-        player_fixes = fixture_map.get(p.get("team"), [])
-        if player_fixes:
-            avg_fdr = sum(f["fdr"] for f in player_fixes) / len(player_fixes)
-            fixture_bonus = (5 - avg_fdr) * 1.5  # max ~6
-        else:
-            fixture_bonus = -2.0  # blank GW penalty
-
-        total += form + ppg + fixture_bonus
-
-    return total
-
-
-def _get_chips_remaining(chips: list[dict], current_gw: int) -> list[str]:
-    """Get list of unused chips for the current half of the season."""
-    all_chips = {"wildcard", "bboost", "freehit", "3xc"}
-    halfway_gw = 19
-
-    if current_gw > halfway_gw:
-        chips_used = {c["name"] for c in chips if c["event"] > halfway_gw}
-    else:
-        chips_used = {c["name"] for c in chips if c["event"] <= halfway_gw}
-
-    return sorted(all_chips - chips_used)
-
-
-def _calculate_momentum(history_current: list[dict], current_gw: int) -> float:
-    """
-    Calculate recent momentum — average points over last 5 GWs.
-    Higher = on an upswing.
-    """
-    recent = [h for h in history_current if current_gw - 5 < h.get("event", 0) <= current_gw]
-    if not recent:
-        return 0.0
-    return sum(h.get("points", 0) for h in recent) / len(recent)
-
-
-def _calculate_team_value(picks: list[dict], players_by_id: dict) -> float:
-    """Calculate total squad value in millions."""
-    total = 0
-    for pick in picks:
-        p = players_by_id.get(pick["element"], {})
-        total += p.get("now_cost", 0)
-    return total / 10
-
-
-def _calculate_win_probabilities(managers: list[dict], gws_remaining: int) -> None:
-    """
-    Convert raw factors into win probabilities using a scoring model.
-
-    The model weights:
-    - Points gap (dominant factor, especially late season)
-    - Squad quality (matters more with more GWs remaining)
-    - Chips remaining (each unused chip ≈ 5-15 point potential)
-    - Momentum (recent form as a trend indicator)
-    - Team value + bank (transfer flexibility)
-    """
-    valid = [m for m in managers if m.get("win_probability") is not None or "error" not in m]
-
-    if not valid:
-        return
-
-    # Late-season factor: points gap matters more as season ends
-    # Early = 0.3, Late = 0.9
-    season_progress = max(0.0, min(1.0, (38 - gws_remaining) / 38))
-    gap_weight = 0.3 + 0.6 * season_progress
-
-    leader_points = max(m["total_points"] for m in valid)
-
+    rng = random.Random(seed)
+    qualities = [m["squad_quality"] for m in managers if m["squad_quality"] is not None]
+    baseline = mean(qualities) if qualities else 0
+    boosts = []
     for m in managers:
-        if "error" in m:
-            continue
-
-        # Points gap score (0-100): leader gets 100, others decrease
-        # Each point behind reduces score, but diminishing effect
-        gap = leader_points - m["total_points"]
-        if gws_remaining > 0:
-            # Normalize gap by remaining GWs — a 20pt gap with 10 GWs left
-            # is more surmountable than with 2 GWs left
-            gap_per_gw = gap / gws_remaining
-            gap_score = max(0, 100 - gap_per_gw * 8)
+        chips = m["chips_remaining"]
+        if chips is not None:
+            values = sorted((CHIP_POINTS.get(c, 0) for c in chips), reverse=True)
+            boosts.append(sum(values[:deadlines]))
         else:
-            gap_score = 100 if gap == 0 else 0
+            boosts.append(None)
+    known = [v for v in boosts if v is not None]
+    neutral = mean(known) if known else 0
+    forecasts = []
+    for m, boost in zip(managers, boosts):
+        quality = m["squad_quality"]
+        adjustment = 0
+        if deadlines and quality is not None:
+            adjustment = max(-12, min(12, (quality - baseline) / 2))
+        expected = m["total_points"] + weeks * m["weekly_edge"] + adjustment
+        expected += neutral if boost is None else boost
+        forecasts.append((expected, math.sqrt(weeks) * m["weekly_sd"]))
 
-        # Squad quality score (normalized to 0-100)
-        squad_scores = [m2["squad_quality"] for m2 in valid if "error" not in m2]
-        max_sq = max(squad_scores) if squad_scores else 1
-        min_sq = min(squad_scores) if squad_scores else 0
-        sq_range = max_sq - min_sq if max_sq != min_sq else 1
-        squad_score = ((m["squad_quality"] - min_sq) / sq_range) * 100
-
-        # Chip advantage score (each chip ≈ 15 points on gap_score scale)
-        chip_count = len(m["chips_remaining"])
-        chip_score = min(100, chip_count * 25)
-
-        # Momentum score (normalized)
-        momentums = [m2["momentum_last_5gw"] for m2 in valid if "error" not in m2]
-        max_mom = max(momentums) if momentums else 1
-        min_mom = min(momentums) if momentums else 0
-        mom_range = max_mom - min_mom if max_mom != min_mom else 1
-        momentum_score = ((m["momentum_last_5gw"] - min_mom) / mom_range) * 100
-
-        # Injury penalty
-        injury_penalty = m["injured_starters"] * 10
-
-        # Weighted composite score
-        raw = (
-            gap_score * gap_weight
-            + squad_score * (0.25 * (1 - season_progress))  # matters less late season
-            + chip_score * 0.15
-            + momentum_score * 0.15
-            - injury_penalty
+    shares = [0.0] * len(managers)
+    outright = [0] * len(managers)
+    tied = [0] * len(managers)
+    ties = 0
+    trials = simulations if weeks and len(managers) > 1 else 1
+    for _ in range(trials):
+        scores = [round(rng.gauss(mu, sigma)) if sigma else mu for mu, sigma in forecasts]
+        best = max(scores)
+        winners = [i for i, score in enumerate(scores) if score == best]
+        if len(winners) > 1:
+            ties += 1
+        for i in winners:
+            shares[i] += 1 / len(winners)
+            if len(winners) > 1:
+                tied[i] += 1
+            else:
+                outright[i] += 1
+    for i, manager in enumerate(managers):
+        manager.update(
+            win_probability=round(100 * shares[i] / trials, 2),
+            outright_win_probability=round(100 * outright[i] / trials, 2),
+            tied_first_probability=round(100 * tied[i] / trials, 2),
         )
-        m["_raw_score"] = max(0, raw)
-
-    # Convert raw scores to probabilities (softmax-like normalization)
-    total_raw = sum(m["_raw_score"] for m in managers if "error" not in m)
-    for m in managers:
-        if "error" in m:
-            m["win_probability"] = 0.0
-            continue
-        if total_raw > 0:
-            m["win_probability"] = round(m["_raw_score"] / total_raw * 100, 1)
-        else:
-            m["win_probability"] = round(100 / len(valid), 1)
-        del m["_raw_score"]
+    return {
+        "method": "monte_carlo",
+        "experimental": True,
+        "seed": seed,
+        "iterations": trials if weeks and len(managers) > 1 else 0,
+        "tie_probability": round(100 * ties / trials, 2),
+        "tie_policy": "Equal shares for joint highest points. Transfer tiebreaks are not modeled.",
+        "assumptions": "Uncalibrated percentages among modeled managers only. Independent normal weekly "
+        "scores based on completed net history, next XI and estimated chip gains. "
+        "Transfers and shared player outcomes are not simulated.",
+    }
 
 
-def _build_insights(managers: list[dict], gws_remaining: int) -> list[str]:
-    """Generate narrative insights about the title race."""
-    insights = []
-    valid = [m for m in managers if "error" not in m]
-    if not valid:
-        return ["Could not analyze managers."]
+async def analyze_league(league_id: int, *, simulations: int = DEFAULT_SIMULATIONS, seed: int = 27) -> dict:
+    """Estimate title shares for the top entries on the first standings page."""
+    if type(simulations) is not int or not 1 <= simulations <= MAX_SIMULATIONS:
+        raise ValueError(f"simulations must be between 1 and {MAX_SIMULATIONS}")
+    if type(seed) is not int:
+        raise ValueError("seed must be an integer")
+    bootstrap, data = await asyncio.gather(get_bootstrap(), get_league_standings(league_id))
+    page = data.get("standings", {})
+    standings = page.get("results", [])
+    if not standings:
+        return {"league_id": league_id, "error": "League not found or has no standings."}
 
-    # Sort by win probability
-    by_prob = sorted(valid, key=lambda m: m.get("win_probability", 0), reverse=True)
-    favourite = by_prob[0]
+    events = {e["id"]: e for e in bootstrap["events"]}
+    current = get_current_gameweek(bootstrap)
+    next_gw = get_next_gameweek(bootstrap)
+    remaining = sum(not e.get("finished") for e in events.values())
+    deadlines = sum(not e.get("finished") and gw >= next_gw and not e.get("is_current") for gw, e in events.items())
+    top = standings[:MAX_ANALYZED]
+    players = {p["id"]: p for p in bootstrap.get("elements", [])}
+    warnings = []
+    fixture_map = {}
+    details = [({}, {}) for _ in top]
+    fixtures = []
+    if remaining:
+        limit = asyncio.Semaphore(4)
 
-    insights.append(
-        f"{favourite['manager_name']} ({favourite['team_name']}) is the favourite "
-        f"at {favourite['win_probability']}% win probability — "
-        f"{favourite['total_points']}pts, rank {favourite['rank']}."
-    )
+        async def fetch(fn, *args):
+            async with limit:
+                return await fn(*args)
 
-    # Check if it's a close race
-    if len(by_prob) >= 2:
-        gap = favourite["total_points"] - by_prob[1]["total_points"]
-        if gap <= 10:
-            insights.append(
-                f"Tight race — only {gap}pts separate {favourite['manager_name']} "
-                f"and {by_prob[1]['manager_name']}. With {gws_remaining} GWs left, anything can happen."
-            )
-        elif gap >= 50 and gws_remaining <= 8:
-            insights.append(
-                f"{favourite['manager_name']} has a commanding {gap}pt lead with only "
-                f"{gws_remaining} GWs remaining — very difficult to overtake."
-            )
+        tasks = [
+            fetch(fn, m["entry"], *args)
+            for m in top
+            for fn, args in [(get_team_picks, (current,)), (get_team_history, ())]
+        ]
+        fixtures, *results = await asyncio.gather(fetch(get_fixtures), *tasks, return_exceptions=True)
+        details = list(zip(results[::2], results[1::2]))
+        if deadlines and isinstance(fixtures, list):
+            teams = {t["id"]: t for t in bootstrap.get("teams", [])}
+            try:
+                fixture_map = _build_fixture_map(fixtures, next_gw, teams_by_id=teams)
+            except (KeyError, TypeError):
+                # Missing difficulty data must not turn a team into a blank.
+                fixture_map = {}
+        if deadlines and not fixture_map:
+            warnings.append("Next fixtures unavailable. Using neutral difficulty.")
+    # Standings may already include live points. Approximate only unplayed minutes.
+    weeks = float(deadlines)
+    if remaining > deadlines:
+        games = [f for f in fixtures if f.get("event") == current] if isinstance(fixtures, list) else []
+        weeks += (
+            mean(0 if f.get("finished") else 1 - min(90, f.get("minutes") or 0) / 90 for f in games) if games else 0.5
+        )
+        warnings.append("Live standings are provisional. Remaining play is approximated.")
 
-    # Chip advantages
-    for m in by_prob[:5]:
-        chips = m.get("chips_remaining", [])
-        if len(chips) >= 3:
-            chip_names = ", ".join(
-                c.replace("3xc", "Triple Captain").replace("bboost", "Bench Boost").replace("freehit", "Free Hit")
-                for c in chips
-            )
-            insights.append(
-                f"{m['manager_name']} still has {len(chips)} chips ({chip_names}) — "
-                f"significant upside potential in the final stretch."
-            )
+    managers = []
+    for row, (picks, history) in zip(top, details):
+        picks = picks if isinstance(picks, dict) else {}
+        history = history if isinstance(history, dict) else {}
+        raw_history_chips = history.get("chips")
+        chips = (
+            get_chips_remaining(bootstrap, raw_history_chips, next_gw)
+            if isinstance(raw_history_chips, list)
+            and all(isinstance(c, dict) and "name" in c and isinstance(c.get("event"), int) for c in raw_history_chips)
+            else None
+        )
+        manager = {
+            "manager_name": row.get("player_name"),
+            "team_name": row.get("entry_name"),
+            "team_id": row["entry"],
+            "rank": row.get("rank"),
+            "total_points": row["total"],
+            "gw_points": row.get("event_total"),
+            "points_from_leader": row["total"] - top[0]["total"],
+            "chips_remaining": chips if deadlines else [],
+            **_history_stats(history, events),
+            **_squad_stats(picks, players, fixture_map),
+        }
+        issues = []
+        if remaining:
+            if manager["history_weeks"] < 5:
+                issues.append("Limited completed history")
+            if deadlines and manager["squad_quality"] is None:
+                issues.append("Incomplete starting XI")
+            if deadlines and chips is None:
+                issues.append("Unknown chips")
+        manager["data_issues"] = issues
+        managers.append(manager)
 
-    # Momentum swings
-    hot_managers = [m for m in by_prob if m["momentum_last_5gw"] >= 65]
-    cold_managers = [m for m in by_prob[:5] if m["momentum_last_5gw"] <= 45]
-
-    for m in hot_managers[:2]:
-        if m != favourite:
-            insights.append(
-                f"{m['manager_name']} is on a hot streak — averaging "
-                f"{m['momentum_last_5gw']}pts over the last 5 GWs. Watch out."
-            )
-
-    for m in cold_managers[:1]:
-        if m == favourite:
-            insights.append(
-                f"Warning: {m['manager_name']} leads but has cooled off recently "
-                f"({m['momentum_last_5gw']}pts avg last 5 GWs). Door is open for challengers."
-            )
-
-    # Injury concerns for contenders
-    for m in by_prob[:3]:
-        if m["injured_starters"] >= 2:
-            insights.append(
-                f"{m['manager_name']} has {m['injured_starters']} injured starters — "
-                f"may need to burn transfers or take hits."
-            )
-
-    return insights
+    partial = bool(page.get("has_next") or len(top) < len(standings) or page.get("page", 1) != 1)
+    if partial:
+        warnings.append("Partial league coverage. Shares are conditional on the analyzed entries only.")
+    limited = sum(bool(m["data_issues"]) for m in managers)
+    if limited:
+        warnings.append(f"Limited data for {limited} managers. Missing inputs use neutral estimates.")
+    simulation = await asyncio.to_thread(_simulate, managers, weeks, deadlines, simulations, seed)
+    simulation["reliability"] = "limited" if warnings else "experimental" if remaining else "final_points"
+    best = max(m["win_probability"] for m in managers)
+    names = ", ".join(m["manager_name"] or str(m["team_id"]) for m in managers if m["win_probability"] == best)
+    insights = [
+        f"Experimental first-place share among {len(top)} analyzed managers — {names} ({best}% each)."
+        if remaining
+        else f"Highest final points among analyzed managers — {names}."
+    ]
+    return {
+        "league_id": league_id,
+        "league_name": data.get("league", {}).get("name", "Unknown"),
+        "total_managers": len(standings),
+        "gameweek": next_gw if events[current].get("finished") else current,
+        "gameweeks_remaining": remaining,
+        "analyzed_top": len(top),
+        "coverage": {
+            "complete": not partial,
+            "has_next": bool(page.get("has_next")),
+            "standings_returned": len(standings),
+            "modeled": len(top),
+            "limited_data": limited,
+            "cutoff_tied": standings[len(top)]["total"] == top[-1]["total"]
+            if len(standings) > len(top)
+            else None
+            if page.get("has_next")
+            else False,
+            "league_size": None if page.get("has_next") or page.get("page", 1) != 1 else len(standings),
+        },
+        "simulation": simulation,
+        "managers": managers,
+        "insights": insights + warnings,
+    }

@@ -66,7 +66,7 @@ class TestValidateTeamId:
         assert _validate_team_id("abc") is not None  # type: ignore[arg-type]
 
     def test_non_int_bool(self):
-        assert _validate_team_id(True) is None
+        assert _validate_team_id(True) is not None
 
 
 # ── _validate_gameweek() ──────────────────────────────────────────────────

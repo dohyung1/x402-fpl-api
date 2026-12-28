@@ -60,4 +60,18 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/clean"
           uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
-          clean/bin/python -I -c 'import asyncio, mcp_server; assert asyncio.run(mcp_server.mcp.list_tools())'
+          clean/bin/python -I - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from mcp.client import Client
+          from mcp.client.stdio import StdioServerParameters
+
+          async def smoke():
+              command = str(Path("clean/bin/fpl-intelligence").resolve())
+              async with Client(StdioServerParameters(command=command), read_timeout_seconds=20) as client:
+                  assert "fpl_manager_hub" in {tool.name for tool in (await client.list_tools()).tools}
+                  result = await client.call_tool("captain_pick", {"gameweek": 0})
+                  assert result.structured_content["isError"] is True
+
+          asyncio.run(smoke())
+          PY
