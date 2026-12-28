@@ -13,6 +13,7 @@ import asyncio
 from collections import defaultdict
 
 from app.algorithms import POSITION_MAP
+from app.algorithms.validation import validate_squad
 from app.fpl_client import (
     get_bootstrap,
     get_current_gameweek,
@@ -133,24 +134,42 @@ def build_bps_data(
     # Map each team to its fixture(s) this GW
     gw_fixtures = [f for f in fixtures if f.get("event") == current_gw]
 
-    # Map each player to their fixture based on team
-    # Build: fixture_id → set of player element_ids
-    fixture_players: dict[int, set[int]] = defaultdict(set)
-    team_to_fixture: dict[int, int] = {}
+    started_by_team = defaultdict(list)
+    for fix in gw_fixtures:
+        if fix.get("started"):
+            for team in (fix["team_h"], fix["team_a"]):
+                started_by_team[team].append(fix["id"])
 
+    # Live stats are GW totals. Only use them directly for a single started match.
+    fixture_live = defaultdict(dict)
+    confirmed = defaultdict(dict)
+    for pid, el in live_elements.items():
+        ids = started_by_team.get(players_by_id.get(pid, {}).get("team"), [])
+        if len(ids) == 1:
+            fixture_live[ids[0]][pid] = el
+        for entry in el.get("explain", []):
+            fid = entry["fixture"]
+            if fid not in ids:
+                continue
+            values = {stat["identifier"]: stat.get("value", stat.get("points", 0)) for stat in entry["stats"]}
+            if "bps" in values:
+                fixture_live[fid][pid] = {"stats": {"bps": values["bps"], "minutes": values.get("minutes", 1)}}
+            if values.get("bonus"):
+                confirmed[pid][fid] = values["bonus"]
+
+    # The fixtures feed supplies individual match BPS even when explain omits them.
     for fix in gw_fixtures:
         fid = fix["id"]
-        team_h = fix["team_h"]
-        team_a = fix["team_a"]
-        team_to_fixture[team_h] = fid
-        team_to_fixture[team_a] = fid
-
-    # Assign all live players to their fixtures
-    for pid, el in live_elements.items():
-        p = players_by_id.get(pid, {})
-        player_team = p.get("team")
-        if player_team and player_team in team_to_fixture:
-            fixture_players[team_to_fixture[player_team]].add(pid)
+        for stat in fix.get("stats", []):
+            if stat["identifier"] not in ("bps", "bonus"):
+                continue
+            for row in stat.get("h", []) + stat.get("a", []):
+                pid = row["element"]
+                if stat["identifier"] == "bonus":
+                    if row["value"]:
+                        confirmed[pid][fid] = row["value"]
+                elif live_elements.get(pid, {}).get("stats", {}).get("minutes", 1) > 0:
+                    fixture_live[fid][pid] = {"stats": {"bps": row["value"], "minutes": 1}}
 
     # Calculate BPS for each fixture
     match_bps = []
@@ -177,8 +196,8 @@ def build_bps_data(
 
         result = _calculate_fixture_bps(
             fixture_id=fid,
-            fixture_player_ids=fixture_players.get(fid, set()),
-            live_elements=live_elements,
+            fixture_player_ids=set(fixture_live[fid]),
+            live_elements=fixture_live[fid],
             players_by_id=players_by_id,
             teams=teams,
         )
@@ -201,7 +220,17 @@ def build_bps_data(
             else:
                 info["bps_behind_bonus"] = 0
 
-        all_player_bonus.update(result["player_bonus"])
+            previous = all_player_bonus.get(pid)
+            if previous:
+                matches = [*previous["fixtures"], info]
+                all_player_bonus[pid] = {
+                    "fixtures": matches,
+                    "bps": sum(m["bps"] for m in matches),
+                    "projected_bonus": sum(m["projected_bonus"] for m in matches),
+                    "match": ", ".join(m["match"] for m in matches),
+                }
+            else:
+                all_player_bonus[pid] = {**info, "fixtures": [info]}
 
         status = "finished" if finished else "live"
         match_bps.append(
@@ -213,6 +242,17 @@ def build_bps_data(
             }
         )
 
+    for pid, summary in all_player_bonus.items():
+        # A confirmed first match must not suppress the second match's projection.
+        included = live_elements.get(pid, {}).get("stats", {}).get("bonus", 0)
+        for match in summary["fixtures"]:
+            award = confirmed[pid].get(match["fixture_id"], 0)
+            if 0 < award <= included:
+                match["projected_bonus"] = 0
+                included -= award
+        pending = sum(m["projected_bonus"] for m in summary["fixtures"])
+        summary["projected_bonus"] = max(0, pending - included)
+
     return match_bps, all_player_bonus
 
 
@@ -220,6 +260,8 @@ def _bonus_narrative(bonus_info: dict | None) -> str:
     """Generate a human-readable bonus status message for a player."""
     if not bonus_info:
         return "No BPS data available"
+    if len(bonus_info.get("fixtures", [])) > 1:
+        return f"Projected additional bonus across fixtures: {bonus_info['projected_bonus']}"
     bps = bonus_info.get("bps", 0)
     projected = bonus_info.get("projected_bonus", 0)
     behind = bonus_info.get("bps_behind_bonus", 0)
@@ -247,6 +289,18 @@ async def get_live_points(team_id: int) -> dict:
     players_by_id = {p["id"]: p for p in bootstrap["elements"]}
     teams = {t["id"]: t for t in bootstrap["teams"]}
 
+    picks = picks_data.get("picks", [])
+    errors = validate_squad(picks, players_by_id, teams)
+    if errors:
+        return {
+            "team_id": team_id,
+            "gameweek": current_gw,
+            "squad_valid": False,
+            "error": "Invalid squad",
+            "validation_errors": errors,
+        }
+    picks = sorted(picks, key=lambda pick: pick["position"])
+
     # Build live stats map: element_id → live stats
     live_elements = {el["id"]: el for el in live_data.get("elements", [])}
 
@@ -259,7 +313,6 @@ async def get_live_points(team_id: int) -> dict:
         teams=teams,
     )
 
-    picks = picks_data.get("picks", [])
     active_chip = picks_data.get("active_chip")
 
     starters = [p for p in picks if p["position"] <= 11]
@@ -282,19 +335,9 @@ async def get_live_points(team_id: int) -> dict:
         multiplier = pick.get("multiplier", 1)
         bonus_info = all_player_bonus.get(element_id)
 
-        # Check if bonus is already included in total_points.
-        # FPL API: stats.bonus > 0 means bonus is confirmed and already in total_points.
-        # In that case, projected_bonus should be 0 to avoid double-counting.
-        el = live_elements.get(element_id, {})
-        confirmed_bonus = el.get("stats", {}).get("bonus", 0)
-        if confirmed_bonus > 0:
-            # Bonus already in total_points — don't add projected on top
-            projected_bonus = 0
-            bonus_status = "confirmed"
-        else:
-            # Bonus not yet confirmed — use BPS projection
-            projected_bonus = bonus_info["projected_bonus"] if bonus_info else 0
-            bonus_status = "projected"
+        confirmed_bonus = live_elements.get(element_id, {}).get("stats", {}).get("bonus", 0)
+        projected_bonus = bonus_info["projected_bonus"] if bonus_info else 0
+        bonus_status = "confirmed" if confirmed_bonus and not projected_bonus else "projected"
 
         return {
             "element_id": element_id,
@@ -315,6 +358,7 @@ async def get_live_points(team_id: int) -> dict:
                 "bps_rank": bonus_info.get("bps_rank") if bonus_info else None,
                 "bps_behind_bonus": bonus_info.get("bps_behind_bonus", 0) if bonus_info else 0,
                 "match": bonus_info.get("match", "") if bonus_info else "",
+                "fixtures": bonus_info["fixtures"] if bonus_info else [],
                 "narrative": (
                     f"Bonus confirmed: {confirmed_bonus} pts"
                     if bonus_status == "confirmed"
@@ -396,9 +440,6 @@ async def get_live_points(team_id: int) -> dict:
         # All days must have bonus_added=True for bonus to be fully confirmed
         bonus_confirmed = all(s.get("bonus_added", False) for s in status_entries)
 
-    # Validate squad composition
-    squad_valid = len(starter_data) == 11 and len(bench_data) == 4
-
     return {
         "team_id": team_id,
         "gameweek": current_gw,
@@ -411,7 +452,7 @@ async def get_live_points(team_id: int) -> dict:
             "Above average" if points_vs_avg > 5 else "Average" if points_vs_avg >= -5 else "Below average"
         ),
         "top_scorer": top_element_info,
-        "squad_valid": squad_valid,
+        "squad_valid": True,
         "num_starters": len(starter_data),
         "starters": starter_data,
         "num_bench": len(bench_data),

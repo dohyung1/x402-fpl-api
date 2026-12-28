@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+- Add chip expiry checks, mini-league exposure, a squad dashboard and opt-in local deadline briefs.
+- Validate squad IDs, structure and formation. Restrict personal captain picks to eligible squad members.
+- Account for transfer profit, the three-player club limit, Free Hits and price-rise headroom.
+- Use experimental, seeded league simulations with explicit coverage and tie handling.
+- Restore deadline snapshots and reject historical evaluations without verified pre-deadline data.
+- Migrate to MCP 2.x with local Streamable HTTP. Player comparison now reports sample size and observed points dispersion instead of the previous consistency proxy.
+
 ## [0.22.1] - 2026-12-28
 
 ### Fixed

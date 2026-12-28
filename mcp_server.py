@@ -22,14 +22,17 @@ Usage:
   # }
 """
 
+import argparse
 import asyncio
 import logging
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
+
+from app.dashboard import register_dashboard
 
 logger = logging.getLogger("fpl-intelligence")
 
-mcp = FastMCP(
+mcp = MCPServer(
     "FPL Intelligence",
     instructions=(
         "You are an expert Fantasy Premier League analyst. "
@@ -40,7 +43,7 @@ mcp = FastMCP(
         "1. PLAYER TEAMS: Player team assignments change every transfer window. "
         "ALWAYS use the 'team' and 'team_full_name' fields returned by these tools. "
         "NEVER rely on your training data for which team a player plays for. "
-        "The tool data is live from the FPL API and is always correct.\n\n"
+        "If data is missing, stale or contradictory, disclose the limitation. Never infer unpublished moves.\n\n"
         "2. COUNTING: Tool outputs include explicit count fields (num_picks, num_starters, "
         "squad_size, etc.). ALWAYS use these counts instead of counting list items yourself. "
         "A valid FPL squad has exactly 11 starters and 4 bench players (15 total). "
@@ -73,26 +76,26 @@ def _error(message: str) -> dict:
 
 def _validate_team_id(team_id: int) -> str | None:
     """Return an error message if team_id is invalid, else None."""
-    if not isinstance(team_id, int) or team_id < 1 or team_id > 20_000_000:
+    if type(team_id) is not int or team_id < 1 or team_id > 20_000_000:
         return "Invalid team_id. Must be a positive integer (find it in your FPL URL: fantasy.premierleague.com/entry/YOUR_ID/event/...)."
     return None
 
 
 def _validate_league_id(league_id: int) -> str | None:
     """Return an error message if league_id is invalid, else None."""
-    if not isinstance(league_id, int) or league_id < 1:
+    if type(league_id) is not int or league_id < 1:
         return "Invalid league_id. Find it in your mini-league URL: fantasy.premierleague.com/leagues/LEAGUE_ID/standings/c"
     return None
 
 
 def _validate_gameweek(gw: int | None) -> str | None:
     """Return an error message if gameweek is out of range, else None."""
-    if gw is not None and (not isinstance(gw, int) or gw < 1 or gw > 38):
+    if gw is not None and (type(gw) is not int or gw < 1 or gw > 38):
         return "Invalid gameweek. Must be between 1 and 38."
     return None
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def captain_pick(gameweek: int | None = None) -> dict:
     """
     Get top 5 captain recommendations for a given FPL gameweek.
@@ -118,7 +121,7 @@ async def captain_pick(gameweek: int | None = None) -> dict:
         return _error("Failed to get captain picks. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def differential_finder(
     max_ownership_pct: float = 10.0,
     gameweek: int | None = None,
@@ -146,7 +149,7 @@ async def differential_finder(
         return _error("Failed to find differentials. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def fixture_outlook(
     gameweeks_ahead: int = 5,
     position: str | None = None,
@@ -173,7 +176,7 @@ async def fixture_outlook(
         return _error("Failed to get fixture outlook. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def price_predictions() -> dict:
     """
     Predict which FPL players are likely to rise or fall in price tonight.
@@ -192,7 +195,7 @@ async def price_predictions() -> dict:
         return _error("Failed to get price predictions. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def transfer_suggestions(
     team_id: int,
     free_transfers: int = 1,
@@ -206,7 +209,7 @@ async def transfer_suggestions(
 
     Args:
         team_id: FPL team ID (the number in your FPL URL).
-        free_transfers: Number of free transfers available (1 or 2). Default 1.
+        free_transfers: Number of free transfers available (1 to 5). Default 1.
         bank: Money in the bank in millions (e.g. 1.5 means 1.5m). Default 0.0.
     """
     if err := _validate_team_id(team_id):
@@ -224,7 +227,7 @@ async def transfer_suggestions(
         return _error("Failed to get transfer suggestions. Check that the team ID is correct and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def player_comparison(player_names: list[str], gameweeks_ahead: int = 5) -> dict:
     """
     Compare 2-4 FPL players head-to-head across all key metrics.
@@ -256,7 +259,7 @@ async def player_comparison(player_names: list[str], gameweeks_ahead: int = 5) -
         return _error("Failed to compare players. Check the player names and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def live_points(team_id: int) -> dict:
     """
     Get live points for a specific FPL team during an active gameweek.
@@ -279,7 +282,7 @@ async def live_points(team_id: int) -> dict:
         return _error("Failed to get live points. Check that the team ID is correct and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def fpl_manager_hub(
     team_id: int,
     gameweeks_ahead: int = 5,
@@ -338,12 +341,38 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
         get_team_history(team_id),
     )
 
+    from datetime import UTC, datetime
+
+    from app.algorithms.deadline import chip_capacity
+    from app.algorithms.validation import validate_squad
+
+    players_by_id = {p["id"]: p for p in bootstrap["elements"]}
+    teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
+    violations = validate_squad(picks_data.get("picks", []), players_by_id, teams_by_id)
+    if violations:
+        return {
+            **_error("Invalid published squad. Recommendations withheld."),
+            "squad_valid": False,
+            "violations": violations,
+        }
+
+    published_gw = current_gw
+    if picks_data.get("active_chip") == "freehit":
+        published_gw -= 1
+        picks_data = await get_team_picks(team_id, published_gw)
+        if validate_squad(picks_data.get("picks", []), players_by_id, teams_by_id) or "bank" not in picks_data.get(
+            "entry_history", {}
+        ):
+            return _error("Permanent squad or balance unavailable after Free Hit.")
+        manager_status["bank"] = picks_data["entry_history"]["bank"] / 10
     bank = manager_status["bank"]
     free_transfers = manager_status["free_transfers"]
 
     # Get real squad value from history API (not summed now_cost which inflates)
     season = history_data.get("current", [])
-    latest_gw_entry = season[-1] if season else {}
+    latest_gw_entry = picks_data.get("entry_history") or next((r for r in season if r["event"] == published_gw), {})
+    if not {"bank", "value"} <= latest_gw_entry.keys():
+        return _error("Published team value or bank missing.")
     # FPL API "value" = total team value (squad + bank), not squad alone
     api_total_value = latest_gw_entry.get("value", 0) / 10
     real_bank = latest_gw_entry.get("bank", 0) / 10
@@ -362,10 +391,7 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
         get_price_predictions(),
     )
 
-    # Build squad overview using element IDs (Fix 8: no web_name collisions)
-    players_by_id = {p["id"]: p for p in bootstrap["elements"]}
-    teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
-    from app.algorithms import INJURY_STATUSES, POSITION_MAP
+    from app.algorithms import INJURY_STATUSES, POSITION_MAP, selectable
     from app.algorithms.captain import _build_fixture_map, _score_player
 
     fixture_map = _build_fixture_map(fixtures, next_gw, teams_by_id=teams_by_id)
@@ -381,7 +407,7 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
         squad_ids.add(element_id)
         team = teams_by_id.get(p["team"], {})
         player_fixtures = fixture_map.get(p["team"])
-        captain_score = _score_player(p, player_fixtures)
+        captain_score = _score_player(p, player_fixtures) if player_fixtures and selectable(p) else None
         cost = p["now_cost"] / 10
 
         # Build opponent string from fixtures (DGW-aware)
@@ -454,13 +480,13 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
     best_gw = max(season, key=lambda g: g.get("points", 0)) if season else {}
     worst_gw = min(season, key=lambda g: g.get("points", 0)) if season else {}
     # Show chip history with half-season context (FPL resets all chips after GW19)
-    halfway_gw = 19
+    halfway_gw = min((w["stop_event"] for w in bootstrap.get("chips", []) if w["name"] == "wildcard"), default=19)
     all_chips_list = history_data.get("chips", [])
-    current_half = "second" if current_gw > halfway_gw else "first"
+    current_half = "second" if next_gw > halfway_gw else "first"
     chips_used = []
     for c in all_chips_list:
         entry = {"chip": c["name"], "gameweek": c["event"]}
-        if current_gw > halfway_gw and c["event"] <= halfway_gw:
+        if next_gw > halfway_gw and c["event"] <= halfway_gw:
             entry["note"] = "first half — has reset"
         chips_used.append(entry)
     # chips_remaining comes from manager_status (correctly filters by half)
@@ -470,6 +496,9 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
         "gameweek": current_gw,
         "prepping_for": f"GW{next_gw}",
         "manager_status": manager_status,
+        "chip_deadlines": chip_capacity(bootstrap, history_data, datetime.now(UTC)),
+        "published_squad_gw": published_gw,
+        "budget_basis": "Last published value including bank. Selling prices and pending transfers are private.",
         "squad_value": real_squad_value,
         "bank": real_bank,
         "total_budget": round(real_squad_value + real_bank, 1),
@@ -501,7 +530,22 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
             ],
         },
         # Fix 7: Use results from existing algorithm functions instead of duplicating logic
-        "captain_recommendation": captain_result["picks"],
+        "captain_recommendation": sorted(
+            (
+                {
+                    "element_id": s["element_id"],
+                    "name": s["name"],
+                    "team": s["team"],
+                    "score": s["captain_score"],
+                    "opponent": s["opponent"],
+                }
+                for s in squad
+                if s["captain_score"] is not None
+            ),
+            key=lambda s: -s["score"],
+        )[:5],
+        "league_wide_captain_picks": captain_result["picks"],
+        "transfer_budget_note": transfer_result.get("budget_note") or transfer_result.get("error"),
         "transfer_suggestions": transfer_result.get("transfer_suggestions", []),
         "differential_targets": diff_result.get("differentials", [])[:10],
         "fixture_outlook": {
@@ -517,7 +561,7 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
     }
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def is_hit_worth_it(
     player_out_id: int,
     player_in_id: int,
@@ -554,7 +598,7 @@ async def is_hit_worth_it(
         return _error("Failed to analyze hit. Check that both player IDs are valid and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def chip_strategy(team_id: int) -> dict:
     """
     Recommend when to use each remaining FPL chip for maximum impact.
@@ -579,7 +623,7 @@ async def chip_strategy(team_id: int) -> dict:
         return _error("Failed to get chip strategy. Check that the team ID is correct and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def rival_tracker(league_id: int, team_id: int) -> dict:
     """
     Analyze your mini-league rivals and get strategies to beat them.
@@ -610,7 +654,39 @@ async def rival_tracker(league_id: int, team_id: int) -> dict:
         return _error("Failed to analyze rivals. Check that the league ID and team ID are correct and try again.")
 
 
-@mcp.tool()
+@mcp.tool(structured_output=True)
+async def chip_deadlines(team_id: int) -> dict:
+    """Check chips that expire, remaining playable deadlines, and the cost of waiting a week."""
+    if err := _validate_team_id(team_id):
+        return _error(err)
+    from app.algorithms.deadline import get_deadline_check
+
+    try:
+        result = await get_deadline_check(team_id)
+        return _error(result["error"]) if "error" in result else result
+    except Exception:
+        logger.exception("Chip deadline lookup failed")
+        return _error("Could not verify chip history and deadlines.")
+
+
+@mcp.tool(structured_output=True)
+async def league_exposure(league_id: int, team_id: int | None = None) -> dict:
+    """Current published mini-league effective ownership with captaincy, threats and differentials. Optional team ID for personal swings."""
+    if err := _validate_league_id(league_id):
+        return _error(err)
+    if team_id is not None and (err := _validate_team_id(team_id)):
+        return _error(err)
+    from app.algorithms.exposure import get_league_exposure
+
+    try:
+        result = await get_league_exposure(league_id, team_id)
+        return _error(result["error"]) if "error" in result else result
+    except Exception:
+        logger.exception("Exposure lookup failed")
+        return _error("Could not verify classic league standings and picks.")
+
+
+@mcp.tool(structured_output=True)
 async def league_analyzer(league_id: int) -> dict:
     """
     Predict who will win a mini-league based on current form, squad quality, and chips remaining.
@@ -641,7 +717,7 @@ async def league_analyzer(league_id: int) -> dict:
 
 # ---------------------------------------------------------------------------
 # MCP Prompt Templates
-@mcp.tool()
+@mcp.tool(structured_output=True)
 async def squad_scout(team_id: int) -> dict:
     """
     Deep scout report using FPL's hidden data fields most managers don't know about.
@@ -798,6 +874,9 @@ def price_change_alert() -> str:
     )
 
 
+register_dashboard(mcp, fpl_manager_hub)
+
+
 def _setup_claude_desktop() -> None:
     """Auto-configure Claude Desktop to use this MCP server."""
     import json
@@ -871,13 +950,37 @@ def _setup_claude_desktop() -> None:
 
 
 def main() -> None:
-    """Entrypoint — handles --setup flag or runs MCP server."""
-    import sys
+    """Run over stdio by default, or serve Streamable HTTP on loopback."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--setup", action="store_true", help="Configure Claude Desktop")
+    mode.add_argument("--http", action="store_true", help="Serve MCP at http://127.0.0.1:8000/mcp")
+    mode.add_argument(
+        "--briefing", type=int, metavar="TEAM_ID", help="Save a local brief within 24 hours of the next deadline"
+    )
+    parser.add_argument("--port", type=int, help="Override the HTTP port (1–65535)")
+    args = parser.parse_args()
+    if args.port is not None and (not args.http or not 1 <= args.port <= 65535):
+        parser.error("--port requires --http and a port between 1 and 65535")
 
-    if "--setup" in sys.argv:
+    if args.briefing is not None:
+        from pathlib import Path
+
+        from app.briefing import save_briefing
+
+        if err := _validate_team_id(args.briefing):
+            parser.error(err)
+        path = asyncio.run(
+            save_briefing(args.briefing, fpl_manager_hub, Path.home() / ".fpl-intelligence" / "briefings")
+        )
+        if path:
+            print(path)
+    elif args.setup:
         _setup_claude_desktop()
+    elif args.http:
+        mcp.run(transport="streamable-http", host="127.0.0.1", port=args.port or 8000)
     else:
-        mcp.run()
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

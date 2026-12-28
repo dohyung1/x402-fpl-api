@@ -20,9 +20,10 @@ classifiers = [
 dependencies = [
     "fastapi>=0.128.8",
     "httpx>=0.28.1",
-    "mcp[cli]>=1.26.0,<2",
+    "mcp[cli]>=2.4.1,<3",
     "pydantic-settings>=2.11.0",
     "python-dotenv>=1.2.1",
+    "tzdata>=2025.2; sys_platform == 'win32'",
     "uvicorn[standard]>=0.39.0",
     "web3>=7.14.1",
 ]

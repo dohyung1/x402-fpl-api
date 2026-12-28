@@ -5,9 +5,9 @@ Ranks teams by aggregate fixture difficulty over the next N gameweeks.
 Home fixtures are weighted lighter (home_weight=0.85) as home advantage eases difficulty.
 """
 
-from app.algorithms import INJURY_STATUSES, POSITION_MAP
+from app.algorithms import POSITION_MAP, selectable
 from app.algorithms.captain import _blend_fdr
-from app.fpl_client import get_bootstrap, get_current_gameweek, get_fixtures
+from app.fpl_client import get_bootstrap, get_current_gameweek, get_fixtures, get_next_gameweek
 
 POSITION_NAMES = {"GKP", "DEF", "MID", "FWD"}
 HOME_WEIGHT = 0.85  # Home FDR counts 85% — home advantage reduces effective difficulty
@@ -26,7 +26,8 @@ async def get_fixture_outlook(
     bootstrap, fixtures = await asyncio.gather(get_bootstrap(), get_fixtures())
     current_gw = get_current_gameweek(bootstrap)
 
-    target_gws = list(range(current_gw, current_gw + gameweeks_ahead))
+    next_gw = get_next_gameweek(bootstrap)
+    target_gws = list(range(next_gw, min(39, next_gw + gameweeks_ahead)))
     teams = {t["id"]: t for t in bootstrap["teams"]}
 
     # Build per-team fixture list for target GWs
@@ -115,7 +116,7 @@ async def get_fixture_outlook(
     # Teams that have a fixture in the immediate next GW
     teams_with_next_fixture = set()
     for fix in fixtures:
-        if fix.get("event") == current_gw:
+        if fix.get("event") == next_gw:
             teams_with_next_fixture.add(fix["team_h"])
             teams_with_next_fixture.add(fix["team_a"])
 
@@ -127,7 +128,7 @@ async def get_fixture_outlook(
             continue  # skip players with no fixture this GW (blank gameweek)
         if position_filter and p["element_type"] not in position_filter:
             continue
-        if p.get("status") in INJURY_STATUSES:
+        if not selectable(p):
             continue
         target_players.append(p)
 
@@ -135,6 +136,7 @@ async def get_fixture_outlook(
 
     players_to_target = [
         {
+            "player_id": p["id"],
             "name": p["web_name"],
             "team": teams.get(p["team"], {}).get("short_name", "?"),
             "team_full_name": teams.get(p["team"], {}).get("name", "?"),

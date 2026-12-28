@@ -470,6 +470,15 @@ class TestBuildBpsData:
 # ---------------------------------------------------------------------------
 
 
+def _complete_squad(bootstrap, picks_data):
+    roles = [3, 2, 4, 1, 2, 2, 3, 3, 3, 4, 4, 1, 3, 2, 2]
+    for slot, role in enumerate(roles, 1):
+        if any(p["position"] == slot for p in picks_data["picks"]):
+            continue
+        bootstrap["elements"].append(_make_player(id=100 + slot, team=14, element_type=role))
+        picks_data["picks"].append({"element": 100 + slot, "position": slot, "multiplier": int(slot <= 11)})
+
+
 class TestGetLivePoints:
     @pytest.mark.asyncio
     async def test_full_response_structure(self):
@@ -526,6 +535,7 @@ class TestGetLivePoints:
         ]
         event_status = {"status": [{"bonus_added": False, "date": "2026-03-23"}]}
 
+        _complete_squad(bootstrap, picks_data)
         with (
             patch("app.algorithms.live.get_bootstrap", new_callable=AsyncMock, return_value=bootstrap),
             patch("app.algorithms.live.get_team_picks", new_callable=AsyncMock, return_value=picks_data),
@@ -537,6 +547,7 @@ class TestGetLivePoints:
             result = await get_live_points(team_id=12345)
 
         # Verify basic structure
+        assert result["squad_valid"] is True
         assert result["team_id"] == 12345
         assert result["gameweek"] == 30
         assert result["bonus_status"] == "provisional"
@@ -571,7 +582,8 @@ class TestGetLivePoints:
         assert len(liv_wol["top_bps"]) == 3  # 3 players in that fixture
 
     @pytest.mark.asyncio
-    async def test_confirmed_bonus(self):
+    @pytest.mark.parametrize("invalid", [False, True])
+    async def test_confirmed_bonus(self, invalid):
         """When bonus is confirmed, status should reflect it."""
         bootstrap = {
             "elements": [_make_player(id=10, web_name="Salah", team=14)],
@@ -596,6 +608,12 @@ class TestGetLivePoints:
         fixtures = [_make_fixture(id=1, event=30, team_h=14, team_a=20, started=True, finished=True)]
         event_status = {"status": [{"bonus_added": True, "date": "2026-03-23"}]}
 
+        _complete_squad(bootstrap, picks_data)
+        picks_data["picks"][0]["is_captain"] = True
+        picks_data["picks"][1]["is_vice_captain"] = True
+        if invalid:
+            picks_data["picks"][1]["element"] = 10
+        live_data["elements"][0]["stats"]["bonus"] = 3
         with (
             patch("app.algorithms.live.get_bootstrap", new_callable=AsyncMock, return_value=bootstrap),
             patch("app.algorithms.live.get_team_picks", new_callable=AsyncMock, return_value=picks_data),
@@ -606,4 +624,37 @@ class TestGetLivePoints:
         ):
             result = await get_live_points(team_id=12345)
 
+        if invalid:
+            assert result["squad_valid"] is False
+            assert any("unique" in error for error in result["validation_errors"])
+            assert "live_total" not in result
+            return
         assert result["bonus_status"] == "confirmed"
+        assert result["starters"][0]["projected_bonus"] == 0
+
+
+@pytest.mark.parametrize("confirmed", [0, 3])
+def test_double_gameweek_fixture_bps(confirmed):
+    first = _make_fixture(finished=True)
+    second = _make_fixture(id=2, team_a=1)
+    first["stats"] = [{"identifier": "bps", "h": [{"element": 10, "value": 40}], "a": []}]
+    if confirmed:
+        first["stats"].append({"identifier": "bonus", "h": [{"element": 10, "value": 3}], "a": []})
+    players = {10: _make_player(id=10), 20: _make_player(id=20, team=1)}
+    live = {10: _make_live_element(id=10, bps=55, bonus=confirmed), 20: _make_live_element(id=20, bps=30)}
+    live[10]["explain"] = [{"fixture": 2, "stats": [{"identifier": "bps", "value": 15}]}]
+    matches, bonus = build_bps_data([first, second], 30, live, players, TEAMS)
+    assert [m["top_bps"][0]["bps"] for m in matches] == [40, 30]
+    assert [m["bps_rank"] for m in bonus[10]["fixtures"]] == [1, 2]
+    assert bonus[10]["projected_bonus"] == 5 - confirmed
+
+
+def test_double_gameweek_never_reuses_aggregate_bps():
+    fixtures = [_make_fixture(), _make_fixture(id=2, team_a=1, started=False)]
+    players = {10: _make_player(id=10)}
+    live = {10: _make_live_element(id=10)}
+    _, bonus = build_bps_data(fixtures, 30, live, players, TEAMS)
+    assert bonus[10]["fixture_id"] == 1
+    fixtures[1]["started"] = True
+    _, bonus = build_bps_data(fixtures, 30, live, players, TEAMS)
+    assert not bonus

@@ -13,11 +13,21 @@ Uses NEXT gameweek by default (what managers are prepping for).
 """
 
 import asyncio
+from collections import Counter
+from decimal import Decimal
 
-from app.algorithms import INJURY_STATUSES, POSITION_MAP
+from app.algorithms import POSITION_MAP, selectable
 from app.algorithms.captain import _build_fixture_map, _score_player
 from app.algorithms.news import format_news_for_reasoning, has_negative_news, news_penalty_score
-from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek, get_team_picks
+from app.fpl_client import (
+    get_bootstrap,
+    get_current_gameweek,
+    get_fixtures,
+    get_manager_transfers,
+    get_next_gameweek,
+    get_team_history,
+    get_team_picks,
+)
 
 
 def _player_value_score(
@@ -72,6 +82,59 @@ def _first_fixture(fixtures: list[dict] | None) -> dict | None:
     return None
 
 
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _purchase_prices(transfers: list, free_hits: set[int], picks_gw: int) -> dict[int, int]:
+    """Use only unambiguous latest permanent acquisitions through the picks deadline."""
+    latest = {}
+    prices = {}
+    for move in transfers:
+        event = move["event"]
+        if not _positive_int(event):
+            return {}
+        if event in free_hits or event > picks_gw:
+            continue
+        incoming, outgoing = move["element_in"], move["element_out"]
+        if not _positive_int(incoming) or not _positive_int(outgoing) or incoming == outgoing:
+            return {}
+        for player in (incoming, outgoing):
+            previous = latest.get(player, 0)
+            if event < previous:
+                continue
+            # Multiple moves involving this player in one GW can obscure the final basis.
+            latest[player] = event
+            prices.pop(player, None)
+            cost = move.get("element_in_cost")
+            if player == incoming and event > previous and _positive_int(cost):
+                prices[player] = cost
+    return prices
+
+
+async def _budget_history(team_id: int, picks_gw: int) -> tuple[set[int], dict[int, int]]:
+    """Optional enrichment. Missing chip data makes even plausible purchases unsafe."""
+    history, transfers = await asyncio.gather(
+        get_team_history(team_id), get_manager_transfers(team_id), return_exceptions=True
+    )
+    if not isinstance(history, dict) or not isinstance(history.get("chips"), list):
+        return set(), {}
+    free_hits = set()
+    for chip in history["chips"]:
+        if not isinstance(chip, dict) or not _positive_int(chip.get("event")):
+            return set(), {}
+        if chip.get("name") == "freehit":
+            free_hits.add(chip["event"])
+        elif chip.get("name") not in ("wildcard", "3xc", "bboost", "manager"):
+            return free_hits, {}
+    if not isinstance(transfers, list):
+        return free_hits, {}
+    try:
+        return free_hits, _purchase_prices(transfers, free_hits, picks_gw)
+    except (KeyError, TypeError):
+        return free_hits, {}
+
+
 async def get_transfer_suggestions(
     team_id: int,
     free_transfers: int = 1,
@@ -81,7 +144,7 @@ async def get_transfer_suggestions(
     Return transfer suggestions for the given FPL team.
 
     team_id: FPL manager's team ID
-    free_transfers: how many free transfers available (1 or 2)
+    free_transfers: how many free transfers available (1 to 5)
     bank_m: bank balance in millions (e.g. 1.5)
 
     Uses NEXT gameweek by default (what managers are prepping for).
@@ -89,17 +152,25 @@ async def get_transfer_suggestions(
     bootstrap, fixtures = await asyncio.gather(get_bootstrap(), get_fixtures())
     next_gw = get_next_gameweek(bootstrap)
 
+    # Public picks are published at the deadline. Only fixtures look ahead.
+    picks_gw = get_current_gameweek(bootstrap)
     try:
-        picks_data = await get_team_picks(team_id, next_gw)
+        picks_data = await get_team_picks(team_id, picks_gw)
     except Exception:
-        # Fall back to current GW picks if next GW picks aren't available yet
-        from app.fpl_client import get_current_gameweek
+        return {"error": f"Could not fetch picks for team {team_id}. Check the team ID is correct."}
 
-        current_gw = get_current_gameweek(bootstrap)
+    free_hits, purchases = await _budget_history(team_id, picks_gw)
+    # The temporary Free Hit squad cannot be used to plan permanent transfers.
+    if picks_data.get("active_chip") == "freehit" or picks_gw in free_hits:
         try:
-            picks_data = await get_team_picks(team_id, current_gw)
+            picks_data = await get_team_picks(team_id, picks_gw - 1)
+            if not picks_data.get("picks") or picks_data.get("active_chip") == "freehit":
+                return {"error": "Permanent squad unavailable after Free Hit."}
         except Exception:
-            return {"error": f"Could not fetch picks for team {team_id}. Check the team ID is correct."}
+            return {"error": "Permanent squad unavailable after Free Hit."}
+        if picks_gw not in free_hits:
+            purchases = {}
+        picks_gw -= 1
 
     players_by_id = {p["id"]: p for p in bootstrap["elements"]}
     teams = {t["id"]: t for t in bootstrap["teams"]}
@@ -115,8 +186,8 @@ async def get_transfer_suggestions(
     squad = []
     for pick in picks_data.get("picks", []):
         p = players_by_id.get(pick["element"])
-        if not p:
-            continue
+        if not p or p.get("team") not in teams:
+            return {"error": "Cannot verify club limits for incomplete squad data."}
         player_fixtures = fixture_map.get(p["team"])
         future_fixtures = [fm.get(p["team"], []) for fm in future_fixture_maps]
         score = _player_value_score(p, player_fixtures, future_fixtures)
@@ -143,36 +214,36 @@ async def get_transfer_suggestions(
     squad.sort(key=lambda x: x["value_score"])
     transfer_out_candidates = squad[: min(free_transfers, len(squad))]
 
-    # FPL selling rule: you get back selling_price, NOT current_price.
-    # selling_price ≈ purchase_price + 50% of profit (rounded down).
-    # Since we don't know purchase_price, we conservatively estimate
-    # selling_price = current_price (user likely bought near current price).
-    # The entry_history "value" field (if available) gives the actual
-    # squad value including selling prices — but per-player is not exposed.
-
     squad_ids = {s["id"] for s in squad}
-
+    club_counts = Counter(s["_raw"]["team"] for s in squad)
+    # All price arithmetic is in tenths. Never round a fractional balance up.
+    bank = int(Decimal(str(bank_m)) * 10)
     suggestions = []
     for sell in transfer_out_candidates:
-        # Use current cost as selling estimate — user will see final budget
-        # in the FPL app when confirming. This is the best we can do without
-        # knowing individual purchase prices.
-        budget = sell["cost"] + bank_m
+        current = sell["_raw"]["now_cost"]
+        purchase = purchases.get(sell["id"])
+        proceeds = current
+        if purchase is not None and current > purchase:
+            proceeds = purchase + (current - purchase) // 2
+        budget = proceeds + bank
+        remaining = club_counts.copy()
+        remaining[sell["_raw"]["team"]] -= 1
+        clubs_valid = max(remaining.values()) <= 3
         pos_type = sell["position_type"]
 
         # Find best replacements: same position, affordable, better value
         replacements = []
         for p in bootstrap["elements"]:
-            if p["id"] == sell["id"]:
+            if p["id"] in squad_ids:
                 continue
             if p["element_type"] != pos_type:
                 continue
-            if p["now_cost"] / 10 > budget:
+            if not clubs_valid or p.get("team") not in teams or remaining[p["team"]] >= 3:
                 continue
-            if p.get("status") in INJURY_STATUSES:
+            headroom = budget - p["now_cost"]
+            if headroom < 0:
                 continue
-            # Don't suggest players already in squad
-            if p["id"] in squad_ids:
+            if not selectable(p):
                 continue
             player_fixtures = fixture_map.get(p["team"])
             if not player_fixtures:
@@ -180,6 +251,9 @@ async def get_transfer_suggestions(
             future_fixes = [fm.get(p["team"], []) for fm in future_fixture_maps]
             score = _player_value_score(p, player_fixtures, future_fixes)
             if score > sell["value_score"]:
+                affordable_after_rise = headroom >= 1
+                if purchase is None and affordable_after_rise:
+                    affordable_after_rise = None
                 first_fix = _first_fixture(player_fixtures)
                 # Captain score gives Claude context on captaincy potential
                 cap_score = round(_score_player(p, player_fixtures), 1)
@@ -191,6 +265,10 @@ async def get_transfer_suggestions(
                         "team_full_name": teams.get(p["team"], {}).get("name", "?"),
                         "position": POSITION_MAP.get(p["element_type"], "?"),
                         "cost": p["now_cost"] / 10,
+                        "headroom_m": headroom / 10,
+                        "headroom_is_upper_bound": purchase is None,
+                        "affordable_now": True if purchase is not None else None,
+                        "affordable_after_0_1_rise": affordable_after_rise,
                         "form": float(p.get("form") or 0),
                         "ppg": float(p.get("points_per_game") or 0),
                         "value_score": score,
@@ -214,7 +292,11 @@ async def get_transfer_suggestions(
                     "reasoning": _sell_reason(sell, sell.get("_raw")),
                 },
                 "transfer_in_options": replacements[:5],
-                "budget_available": round(budget, 1),
+                "budget_available": budget / 10,
+                "budget_basis": "transfer_history" if purchase is not None else "current_price_upper_bound",
+                "budget_is_upper_bound": purchase is None,
+                "purchase_price_m": purchase / 10 if purchase is not None else None,
+                "selling_price_m": proceeds / 10 if purchase is not None else None,
             }
         )
 
@@ -234,7 +316,13 @@ async def get_transfer_suggestions(
         "gameweek": next_gw,
         "free_transfers": free_transfers,
         "bank_balance_m": bank_m,
-        "budget_note": "Budget estimates use current player prices. FPL's selling price may differ if a player's value has risen since purchase — check the FPL app for your exact budget.",
+        "picks_gameweek": picks_gw,
+        "budget_note": (
+            "Each move is assessed independently using the supplied bank and current prices. "
+            "Without a verified purchase, budget and headroom are upper bounds. "
+            "Null affordability means unknown. The rise scenario adds £0.1m to the incoming price only. "
+            "Check selling prices and funds in FPL before transferring."
+        ),
         "num_suggestions": len(suggestions),
         "transfer_suggestions": suggestions,
         "squad_size": len(squad_overview),

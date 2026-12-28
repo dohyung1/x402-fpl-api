@@ -53,7 +53,7 @@ Your league ID is in the mini-league URL:
 https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 ```
 
-## 12 Tools
+## Tools
 
 | Tool | What it does |
 |---|---|
@@ -62,46 +62,45 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `transfer_suggestions` | Who to bring in and ship out based on your squad and budget |
 | `player_comparison` | Head-to-head compare 2-4 players across every metric |
 | `is_hit_worth_it` | Should you take a -4? Projects net points over N gameweeks |
-| `chip_strategy` | Optimal gameweek for each chip — factors in DGW predictions |
+| `chip_strategy` | Suggested chip schedule with blank and double gameweek scenarios |
+| `chip_deadlines` | Chips at risk of expiring, deadlines in UK time and UTC, and Free Hit cooldowns |
+| `league_exposure` | See who gains on each player point using published captain and bench multipliers |
+| `fpl_dashboard` | View your XI and bench, then preview a single transfer in compatible MCP Apps clients |
 | `differential_finder` | Hidden gems outperforming their ownership |
 | `fixture_outlook` | Teams ranked by upcoming fixture difficulty |
-| `price_predictions` | Who's rising and falling tonight |
+| `price_predictions` | Indicators of potential price changes |
 | `live_points` | Live score, projected bonus, auto-sub scenarios |
 | `rival_tracker` | Spy on mini-league rivals — differentials, weaknesses, predicted moves |
-| `league_analyzer` | Win probabilities for your league — who's the favourite and why |
+| `league_analyzer` | Experimental title simulations with coverage and uncertainty notes |
 | `squad_scout` | Deep scout using FPL's hidden data — ep_next, set pieces, suspension risks |
 
-## Example Prompts
+## Try it with your team
 
-```
-"Give me the full breakdown on team 5456980 — captain, transfers, everything"
+Replace TEAM_ID and LEAGUE_ID with this season’s IDs.
 
-"I have 2 free transfers and 1.5m in the bank. Who should I bring in?"
+- “Use chip_deadlines for TEAM_ID. What expires if I wait a week? Can I Free Hit either side of the reset?”
+- “Everyone in LEAGUE_ID owns my captain. For TEAM_ID, whose goals actually help me catch up?”
+- “Open fpl_dashboard for TEAM_ID. Show me one transfer I can still afford after a £0.1m price rise. Flag any uncertain selling price.”
+- “Compare my two best captain options for TEAM_ID. Give me one reason to go against the favourite.”
+- “Run league_analyzer for LEAGUE_ID. How much of the league did you cover, and which assumptions matter most?”
 
-"Salah vs Palmer vs Saka — who's the best pick for the next 5 gameweeks?"
+## How to read the results
 
-"I want to bring in Haaland for a -4. Is it worth the hit?"
+Public picks reflect the last published deadline. Pending transfers, current chip activations and exact selling prices may be private. An upper-bound budget can overstate what you can spend. Verify funds in FPL before committing.
 
-"I still have my bench boost and triple captain. When should I use them?"
+League exposure covers up to 50 managers on the first standings page. A player owned by everyone and captained by half has 150% effective ownership if the rest start them normally. The personal swing compares your multiplier with the other sampled managers’ average. Unpublished and invalid squads are excluded. Live substitutions can change these figures.
 
-"Find me some differentials under 3% ownership that are actually returning points"
+Title simulations are experimental. They use historical scores, the published squad and estimated chip gains. Results apply only to the managers modeled. They do not simulate future transfers or correlated player outcomes.
 
-"It's 60 minutes into the games — how's my team doing? Any auto-subs?"
+## Optional local features
 
-"Show me everything about mini-league 1189955 — who's going to win?"
+- Run `fpl-intelligence --http` to serve Streamable HTTP at `http://127.0.0.1:8000/mcp` on your computer. The default transport remains stdio.
+- Run `fpl-intelligence --briefing TEAM_ID` from your local scheduler hourly. It saves one private JSON file under `~/.fpl-intelligence/briefings/` during the 24 hours before each deadline. It does nothing outside that window. No scheduler is installed automatically.
+- The dashboard falls back to text when a client cannot display MCP Apps. It previews moves only.
 
-"How do I beat my rivals in league 1189955? I'm team 5456980"
+## Data sources
 
-"Which players are about to drop in price tonight? I need to sell before the deadline"
-
-"Scout my squad — who's nailed, who's at risk of rotation, any suspension danger?"
-```
-
-## How It Works
-
-FPL Intelligence connects to the official [FPL API](https://fantasy.premierleague.com/api/bootstrap-static/) — the same free, public data that powers the FPL website. All data is real-time. See the full [FPL API reference on Postman](https://www.postman.com/fplassist/fpl-assist/collection/zqlmv01/fantasy-premier-league-api?sideView=agentMode) for endpoint documentation.
-
-The server runs locally on your machine and talks to Claude Desktop via [MCP](https://modelcontextprotocol.io). No API keys, no accounts, no data leaves your machine except FPL API calls.
+FPL Intelligence reads the [FPL API](https://fantasy.premierleague.com/api/bootstrap-static/) with short-lived caches. See the [community Postman collection](https://www.postman.com/fplassist/fpl-assist/collection/zqlmv01/fantasy-premier-league-api?sideView=agentMode). Chip analysis can also consult public fixture articles. Your MCP client receives the tool results.
 
 ### Install from Source
 

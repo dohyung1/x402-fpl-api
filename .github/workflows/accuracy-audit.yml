@@ -18,6 +18,9 @@ on:
         description: "FPL team ID for team-dependent tools"
         default: "5293026"
 
+permissions:
+  contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -29,7 +32,11 @@ jobs:
         uses: astral-sh/setup-uv@v7
 
       - name: Run accuracy audit
-        run: uv run python scripts/accuracy_audit.py --team-id ${{ github.event.inputs.team_id || '5293026' }}
+        env:
+          TEAM_ID: ${{ inputs.team_id || '5293026' }}
+        run: |
+          [[ "$TEAM_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          uv run --locked python scripts/accuracy_audit.py --team-id "$TEAM_ID"
 
       - name: Upload audit report
         uses: actions/upload-artifact@v4
