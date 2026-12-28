@@ -28,7 +28,7 @@ import logging
 
 from mcp.server import MCPServer
 
-from app.dashboard import register_dashboard
+from app.dashboard import PUBLIC_FPL_READ, register_dashboard
 
 logger = logging.getLogger("fpl-intelligence")
 
@@ -95,7 +95,7 @@ def _validate_gameweek(gw: int | None) -> str | None:
     return None
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def captain_pick(gameweek: int | None = None) -> dict:
     """
     Get top 5 captain recommendations for a given FPL gameweek.
@@ -121,7 +121,7 @@ async def captain_pick(gameweek: int | None = None) -> dict:
         return _error("Failed to get captain picks. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def differential_finder(
     max_ownership_pct: float = 10.0,
     gameweek: int | None = None,
@@ -149,7 +149,7 @@ async def differential_finder(
         return _error("Failed to find differentials. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def fixture_outlook(
     gameweeks_ahead: int = 5,
     position: str | None = None,
@@ -176,7 +176,7 @@ async def fixture_outlook(
         return _error("Failed to get fixture outlook. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def price_predictions() -> dict:
     """
     Predict which FPL players are likely to rise or fall in price tonight.
@@ -195,7 +195,7 @@ async def price_predictions() -> dict:
         return _error("Failed to get price predictions. The FPL API may be temporarily unavailable — try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def transfer_suggestions(
     team_id: int,
     free_transfers: int = 1,
@@ -227,7 +227,7 @@ async def transfer_suggestions(
         return _error("Failed to get transfer suggestions. Check that the team ID is correct and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def player_comparison(player_names: list[str], gameweeks_ahead: int = 5) -> dict:
     """
     Compare 2-4 FPL players head-to-head across all key metrics.
@@ -259,7 +259,7 @@ async def player_comparison(player_names: list[str], gameweeks_ahead: int = 5) -
         return _error("Failed to compare players. Check the player names and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def live_points(team_id: int) -> dict:
     """
     Get live points for a specific FPL team during an active gameweek.
@@ -282,7 +282,7 @@ async def live_points(team_id: int) -> dict:
         return _error("Failed to get live points. Check that the team ID is correct and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def fpl_manager_hub(
     team_id: int,
     gameweeks_ahead: int = 5,
@@ -561,7 +561,7 @@ async def _fpl_manager_hub_impl(team_id: int, gameweeks_ahead: int) -> dict:
     }
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def is_hit_worth_it(
     player_out_id: int,
     player_in_id: int,
@@ -598,7 +598,7 @@ async def is_hit_worth_it(
         return _error("Failed to analyze hit. Check that both player IDs are valid and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def chip_strategy(team_id: int, free_hit_budget_m: float | None = None) -> dict:
     """
     Recommend when to use each remaining FPL chip for maximum impact.
@@ -628,7 +628,7 @@ async def chip_strategy(team_id: int, free_hit_budget_m: float | None = None) ->
         return _error("Failed to get chip strategy. Check that the team ID is correct and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def rival_tracker(league_id: int, team_id: int) -> dict:
     """
     Analyze your mini-league rivals and get strategies to beat them.
@@ -659,7 +659,7 @@ async def rival_tracker(league_id: int, team_id: int) -> dict:
         return _error("Failed to analyze rivals. Check that the league ID and team ID are correct and try again.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def chip_deadlines(team_id: int) -> dict:
     """Check chips that expire, remaining playable deadlines, and the cost of waiting a week."""
     if err := _validate_team_id(team_id):
@@ -674,7 +674,7 @@ async def chip_deadlines(team_id: int) -> dict:
         return _error("Could not verify chip history and deadlines.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def league_exposure(league_id: int, team_id: int | None = None) -> dict:
     """Current published mini-league effective ownership with captaincy, threats and differentials. Optional team ID for personal swings."""
     if err := _validate_league_id(league_id):
@@ -691,7 +691,7 @@ async def league_exposure(league_id: int, team_id: int | None = None) -> dict:
         return _error("Could not verify classic league standings and picks.")
 
 
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def league_analyzer(league_id: int) -> dict:
     """
     Predict who will win a mini-league based on current form, squad quality, and chips remaining.
@@ -722,7 +722,7 @@ async def league_analyzer(league_id: int) -> dict:
 
 # ---------------------------------------------------------------------------
 # MCP Prompt Templates
-@mcp.tool(structured_output=True)
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def squad_scout(team_id: int) -> dict:
     """
     Deep scout report using FPL's hidden data fields most managers don't know about.

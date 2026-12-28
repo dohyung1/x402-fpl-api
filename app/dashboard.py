@@ -118,6 +118,9 @@ def _dashboard(hub, team_id):
     )
 
 
+PUBLIC_FPL_READ = types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+
+
 def register_dashboard(mcp: MCPServer, get_hub: Callable[[int], Awaitable[dict]]) -> None:
     """Register the static view and its read-only data tool."""
 
@@ -130,7 +133,7 @@ def register_dashboard(mcp: MCPServer, get_hub: Callable[[int], Awaitable[dict]]
         """Interactive FPL squad and single-transfer preview."""
         return _HTML
 
-    @mcp.tool(meta={"ui": {"resourceUri": _URI}}, annotations=types.ToolAnnotations(readOnlyHint=True))
+    @mcp.tool(meta={"ui": {"resourceUri": _URI}}, annotations=PUBLIC_FPL_READ)
     async def fpl_dashboard(team_id: int) -> types.CallToolResult:
         """Show the starting XI, bench and estimated cost of each listed single transfer."""
         if not 1 <= team_id <= 20_000_000:
