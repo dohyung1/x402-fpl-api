@@ -12,7 +12,7 @@ When multiple chips are available, the algorithm finds the optimal sequence:
 
 Scoring principles:
   - BB: dominated by confirmed DGW team count (mega DGW with 12 teams >> normal GW)
-  - FH: dominated by blank team count (BGW with 16 teams blanking >> normal GW)
+  - FH: projected gain against the strongest XI from the published squad
   - TC: DGW presence × best captain score (captain plays twice = 2x value)
   - WC: strategic — placed to maximize value of remaining chips (especially BB)
 
@@ -31,6 +31,7 @@ from app.algorithms.dgw_intel import (
     fetch_community_dgw_intel,
     merge_intel_with_api_predictions,
 )
+from app.algorithms.free_hit_plan import compare_weeks, format_draft
 from app.fpl_client import (
     get_bootstrap,
     get_chip_windows,
@@ -212,7 +213,10 @@ def _score_fh_for_gw(gw: int, gw_stats: dict) -> float:
     stats = gw_stats[gw]
     score = 0.0
 
-    # Blank teams: THE dominant factor for FH
+    if "gain" in stats:
+        return stats["gain"]
+
+    # Fixture-only fallback
     # BGW with 16 teams blanking = only 4 teams playing = FH is essential
     blank_teams = stats["blank_teams"]
     if blank_teams >= 10:
@@ -432,7 +436,7 @@ def _find_optimal_chip_assignment(
     return best_assignment
 
 
-async def get_chip_strategy(team_id: int) -> dict:
+async def get_chip_strategy(team_id: int, free_hit_budget_m: float | None = None) -> dict:
     """
     Recommend the best gameweek for each remaining chip using multi-chip sequencing.
 
@@ -441,7 +445,8 @@ async def get_chip_strategy(team_id: int) -> dict:
     - FH for BGWs: Free Hit during blank gameweeks
     - TC for DGWs: Triple Captain when premium player has 2 fixtures
     """
-    bootstrap, fixtures = await asyncio.gather(get_bootstrap(), get_fixtures())
+    bootstrap = await get_bootstrap()
+    fixtures = await get_fixtures()
     current_gw = get_current_gameweek(bootstrap)
     next_gw = get_next_gameweek(bootstrap)
 
@@ -466,6 +471,11 @@ async def get_chip_strategy(team_id: int) -> dict:
             "recommendations": [],
             "message": "No chips available for this gameweek.",
         }
+
+    squad_gw = current_gw
+    if any(c["name"] == "freehit" and c["event"] == current_gw for c in chips_used_list) and current_gw > 1:
+        squad_gw -= 1
+        picks_data = await get_team_picks(team_id, squad_gw)
 
     # Build data structures
     players_by_id = {p["id"]: p for p in bootstrap["elements"]}
@@ -495,28 +505,10 @@ async def get_chip_strategy(team_id: int) -> dict:
     # Fetch community DGW/BGW intelligence (best-effort, non-blocking)
     community_intel: dict = {}
     try:
-        community_intel = await fetch_community_dgw_intel()
+        community_intel = await fetch_community_dgw_intel(bootstrap, next_gw)
         likely_dgw_gws = merge_intel_with_api_predictions(likely_dgw_gws, community_intel, teams_by_id)
     except Exception:
         logger.warning("Community DGW intel fetch failed, using API data only")
-
-    # Build predicted BGW info from community intel
-    # Community sources know about future BGWs before FPL API reflects them
-    predicted_bgw_teams: dict[int, list[str]] = {}
-    if community_intel:
-        short_to_id: dict[str, int] = {}
-        for tid, team in teams_by_id.items():
-            short_to_id[team.get("short_name", "")] = tid
-
-        for gw_str, info in community_intel.get("bgws", {}).items():
-            gw = int(gw_str)
-            team_ids = []
-            for short_name in info.get("teams", []):
-                tid = short_to_id.get(short_name)
-                if tid:
-                    team_ids.append(tid)
-            if team_ids:
-                predicted_bgw_teams[gw] = team_ids
 
     # Pre-compute per-GW stats
     gw_stats = {}
@@ -528,27 +520,26 @@ async def get_chip_strategy(team_id: int) -> dict:
         fixture_map = _build_fixture_map(fixtures, gw, teams_by_id=teams_by_id)
         predicted_dgw_teams = likely_dgw_gws.get(gw, [])
 
-        # Add community-predicted blank teams (not yet in FPL API)
-        predicted_blank_team_ids = predicted_bgw_teams.get(gw, [])
-        # Don't double-count teams already blanking in FPL API
-        playing: set[int] = set()
-        for fix in fixtures:
-            if fix.get("event") == gw:
-                playing.add(fix["team_h"])
-                playing.add(fix["team_a"])
-        extra_blanks = len([t for t in predicted_blank_team_ids if t in playing])
-        total_blank_teams = blank_teams + extra_blanks
-
+        predicted_dgw_teams = [tid for tid in predicted_dgw_teams if len(fixture_map.get(tid, [])) < 2]
         gw_stats[gw] = {
             "dgw_teams": dgw_teams,
             "predicted_dgw_teams": predicted_dgw_teams,
             "total_dgw_teams": dgw_teams + len(predicted_dgw_teams),
-            "blank_teams": total_blank_teams,
-            "predicted_blank_teams": len(predicted_blank_team_ids),
+            "blank_teams": blank_teams,
             "avg_fdr": avg_fdr,
             "fixture_count": fix_count,
             "fixture_map": fixture_map,
         }
+
+    comparison, drafts = {}, {}
+    if "freehit" in windows:
+        start, stop = windows["freehit"]
+        weeks = [w for w in scan_gws if start <= w <= stop]
+        comparison, drafts = await compare_weeks(
+            team_id, squad_gw, picks_data, bootstrap, fixtures, weeks, free_hit_budget_m
+        )
+        for week, draft in drafts.items():
+            gw_stats[week]["gain"] = draft["gain"]
 
     # Find optimal chip assignment using multi-chip sequencing
     assignment = _find_optimal_chip_assignment(
@@ -638,8 +629,10 @@ async def get_chip_strategy(team_id: int) -> dict:
             reasoning_parts = []
             if stats["blank_teams"] > 0:
                 reasoning_parts.append(f"{stats['blank_teams']} teams have no fixture (blank GW)")
-            if stats["blank_teams"] >= 10:
-                reasoning_parts.append("major BGW — Free Hit is essential to field 11 playing players")
+            if best_gw in drafts:
+                reasoning_parts.append(f"Estimated gain vs best unchanged XI: {score:+.2f} points including captaincy")
+            else:
+                reasoning_parts.append("Fixture-only fallback. Personal comparison unavailable")
             if stats["dgw_teams"] > 0:
                 reasoning_parts.append(f"{stats['dgw_teams']} teams have confirmed DGW")
             if stats["predicted_dgw_teams"]:
@@ -752,10 +745,15 @@ async def get_chip_strategy(team_id: int) -> dict:
         "recommendations": recommendations,
     }
 
+    if comparison:
+        result["free_hit_comparison"] = comparison
+        if drafts and "freehit" in assignment:
+            week = assignment["freehit"][0]
+            comparison["draft"] = {"gameweek": week, **format_draft(drafts[week], players_by_id, teams_by_id)}
     if pending_dgws:
         result["pending_dgws"] = {
             "summary": (
-                f"{len(teams_with_pending)} teams have postponed fixtures that will create future DGWs. "
+                f"{len(teams_with_pending)} teams have postponed fixtures that could create future DGWs. "
                 f"Check chip deadlines before waiting for fixture confirmation."
             ),
             "teams": pending_dgws,

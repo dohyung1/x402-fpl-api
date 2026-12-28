@@ -62,7 +62,7 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `transfer_suggestions` | Who to bring in and ship out based on your squad and budget |
 | `player_comparison` | Head-to-head compare 2-4 players across every metric |
 | `is_hit_worth_it` | Should you take a -4? Projects net points over N gameweeks |
-| `chip_strategy` | Suggested chip schedule with blank and double gameweek scenarios |
+| `chip_strategy` | Compare Free Hit weeks against your best unchanged XI. Ask for the 15-player draft and estimated gain. Pass total funds including bank as `free_hit_budget_m` if known. |
 | `chip_deadlines` | Chips at risk of expiring, deadlines in UK time and UTC, and Free Hit cooldowns |
 | `league_exposure` | See who gains on each player point using published captain and bench multipliers |
 | `fpl_dashboard` | View your XI and bench, then preview a single transfer in compatible MCP Apps clients |

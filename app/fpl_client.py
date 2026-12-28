@@ -11,6 +11,7 @@ During live matches, callers that need fresh data should pass ttl=0.
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -79,7 +80,21 @@ async def get_bootstrap() -> dict:
     Returns all players, teams, gameweeks, scoring rules.
     This is the main data source — ~1 MB JSON, cache aggressively.
     """
-    return await _fetch("/bootstrap-static/")
+    data = await _fetch("/bootstrap-static/")
+    if _expired_deadline(data):
+        # Fixtures and manager history may also predate the deadline.
+        _cache.clear()
+        data = await _fetch("/bootstrap-static/", ttl=0)
+        if _expired_deadline(data):
+            raise ValueError("FPL has not rolled over the elapsed deadline yet. Retry after the update.")
+    return data
+
+
+def _expired_deadline(data):
+    for event in data.get("events", []):
+        if event.get("is_next") and event.get("deadline_time"):
+            return datetime.fromisoformat(event["deadline_time"]) <= datetime.now(UTC)
+    return False
 
 
 async def get_fixtures() -> list:

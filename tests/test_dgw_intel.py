@@ -7,6 +7,13 @@ Covers:
 - merge_intel_with_api_predictions() — merging community + API data
 """
 
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from app.algorithms import dgw_intel as intel
 from app.algorithms.dgw_intel import (
     _extract_dgw_bgw_from_text,
     _match_team_name,
@@ -80,10 +87,10 @@ class TestExtractDgwBgwFromText:
         assert "ARS" in result["bgws"]["31"]["teams"]
         assert "WOL" in result["bgws"]["31"]["teams"]
 
-    def test_confirmed_status(self):
+    def test_confirmation_language_is_only_predicted(self):
         text = "Double Gameweek 26 has been confirmed with Arsenal playing twice."
         result = _extract_dgw_bgw_from_text(text)
-        assert result["dgws"]["26"]["status"] == "confirmed"
+        assert result["dgws"]["26"]["status"] == "predicted"
 
     def test_predicted_status_default(self):
         text = "DGW33 is expected to be the biggest double."
@@ -127,7 +134,7 @@ class TestExtractDgwBgwFromText:
         )
         result = _extract_dgw_bgw_from_text(text)
         assert "31" in result["bgws"]
-        assert "ARS" in result["bgws"]["31"]["teams"]
+        assert result["bgws"]["31"]["teams"] == []  # Separate sentence
         assert "33" in result["dgws"]
 
 
@@ -173,3 +180,173 @@ class TestMergeIntelWithApiPredictions:
         intel = {"dgws": {"33": {"teams": ["XYZ"]}}}
         result = merge_intel_with_api_predictions(api, intel, self._make_teams_by_id())
         assert 33 not in result  # XYZ didn't resolve to any team ID
+
+
+class Clock(datetime):
+    current = datetime(2026, 4, 1, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+def article(
+    body="Official DGW33 Arsenal and Ipswich. BGW34 Chelsea confirmed.",
+    season="2025/26",
+    published="2026-03-31T12:00:00Z",
+):
+    return (
+        f'<title>Fixtures {season}</title><meta property="article:published_time" content="{published}">'
+        f"<article>{body}</article>"
+    )
+
+
+@pytest.fixture
+def context(monkeypatch):
+    monkeypatch.setattr(intel, "datetime", Clock)
+    monkeypatch.setattr(intel, "_intel_cache", {})
+    monkeypatch.setattr(intel, "SOURCES", intel.SOURCES[:1])
+    url = intel.SOURCES[0]["url"]
+    get = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("GET", url), text=article()))
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    bootstrap = {
+        "teams": [{"short_name": "ARS"}, {"short_name": "CHE"}],
+        "events": [
+            {"id": gw, "deadline_time": f"2026-04-{day:02}T12:00:00Z"} for gw, day in [(32, 2), (33, 9), (34, 16)]
+        ],
+    }
+    return bootstrap, get
+
+
+async def test_cache_rechecks_teams_weeks_and_status(context):
+    bootstrap, get = context
+    first = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert first["dgws"] == {"33": {"teams": ["ARS"], "status": "predicted", "sources": ["premierleague.com"]}}
+    assert first["bgws"]["34"]["teams"] == ["CHE"]
+    assert first["bgws"]["34"]["status"] == "predicted"
+    assert "unconfirmed" in first["uncertainty"]
+    first["dgws"]["33"]["status"] = "confirmed"
+    bootstrap["teams"].pop()
+    second = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert second["bgws"] == {}
+    assert second["dgws"]["33"]["status"] == "predicted"
+    bootstrap["events"] = bootstrap["events"][2:]
+    third = await intel.fetch_community_dgw_intel(bootstrap, 34)
+    assert third["dgws"] == third["bgws"] == {}
+    get.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        article(season="2024/25"),
+        article(season=""),
+        article(body="DGW33 Arsenal in 24/25"),
+        article(published=""),
+        article(published="2026-03-01T12:00:00Z"),
+        article(published="2026-04-02T12:00:00Z"),
+        article(published="2026-03-31T12:00:00"),
+        "<article>Confirmed DGW33 Arsenal</article>",
+    ],
+)
+async def test_unverified_articles_fail_closed(context, html):
+    bootstrap, get = context
+    get.return_value = httpx.Response(200, request=get.return_value.request, text=html)
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["dgws"] == result["bgws"] == {}
+    assert result["errors"] and result["uncertainty"]
+    assert not intel._intel_cache
+
+
+async def test_article_expires_inside_cache_ttl(context, monkeypatch):
+    bootstrap, get = context
+    get.return_value = httpx.Response(
+        200, request=get.return_value.request, text=article(published="2026-03-25T00:01:00Z")
+    )
+    assert (await intel.fetch_community_dgw_intel(bootstrap, 32))["dgws"]
+    monkeypatch.setattr(Clock, "current", Clock.current + timedelta(minutes=2))
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["dgws"] == result["bgws"] == {}
+    get.assert_awaited_once()
+
+
+async def test_source_reverified_before_cache(context, monkeypatch):
+    bootstrap, get = context
+    assert (await intel.fetch_community_dgw_intel(bootstrap, 32))["dgws"]
+    monkeypatch.setitem(intel.SOURCES[0], "url", "https://example.org/")
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["dgws"] == result["bgws"] == {}
+    assert result["errors"]
+    get.assert_awaited_once()
+
+
+async def test_wrong_response_url(context):
+    bootstrap, get = context
+    get.return_value = httpx.Response(200, request=httpx.Request("GET", "https://example.org"), text=article())
+    assert not (await intel.fetch_community_dgw_intel(bootstrap, 32))["dgws"]
+
+
+async def test_no_old_season_sources(context, monkeypatch):
+    bootstrap, get = context
+    monkeypatch.setattr(Clock, "current", Clock.current.replace(year=2027))
+    for event in bootstrap["events"]:
+        event["deadline_time"] = event["deadline_time"].replace("2026", "2027")
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["errors"] and not result["dgws"]
+    get.assert_not_awaited()
+
+
+@pytest.mark.parametrize("next_gw", [None, 0, 33, 39, "32", True])
+async def test_invalid_next_gw(context, next_gw):
+    bootstrap, get = context
+    assert (await intel.fetch_community_dgw_intel(bootstrap, next_gw))["errors"]
+    get.assert_not_awaited()
+
+
+async def test_week_and_alias_boundaries(context):
+    bootstrap, get = context
+    html = article("DGW31 Arsenal. DGW35 Chelsea. DGW330 Chelsea. BGW33 City and United. DGW34 Arsenal.")
+    get.return_value = httpx.Response(200, request=get.return_value.request, text=html)
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert list(result["dgws"]) == ["34"]
+    assert not result["bgws"]
+
+
+async def test_expired_cache_never_used_on_fetch_failure(context, monkeypatch):
+    bootstrap, get = context
+    assert (await intel.fetch_community_dgw_intel(bootstrap, 32))["dgws"]
+    monkeypatch.setattr(intel, "INTEL_CACHE_TTL", 0)
+    get.side_effect = httpx.ReadTimeout("timeout")
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["errors"] and not result["dgws"] and not result["bgws"]
+    assert get.await_count == 2
+
+
+async def test_conflicting_predictions_omitted(context):
+    bootstrap, get = context
+    html = article("DGW33 Arsenal and Chelsea. BGW33 Arsenal.")
+    get.return_value = httpx.Response(200, request=get.return_value.request, text=html)
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["dgws"]["33"]["teams"] == ["CHE"]
+    assert result["errors"] and not result["bgws"]
+
+
+async def test_inconsistent_bootstrap_invalidates_cache(context):
+    bootstrap, get = context
+    assert (await intel.fetch_community_dgw_intel(bootstrap, 32))["dgws"]
+    bootstrap["events"][0]["deadline_time"] = "2025-04-01T00:00:00Z"
+    result = await intel.fetch_community_dgw_intel(bootstrap, 32)
+    assert result["errors"] and not result["dgws"] and not result["bgws"]
+    get.assert_awaited_once()
+
+
+def test_merge_rejects_false_confirmation_and_invalid_weeks():
+    api = {33: [1]}
+    community = {
+        "dgws": {
+            "33": {"status": "confirmed", "teams": ["CHE"]},
+            "unknown": {"teams": ["CHE"]},
+            "39": {"teams": ["CHE"]},
+        }
+    }
+    assert merge_intel_with_api_predictions(api, community, {2: {"short_name": "CHE"}}) == {33: [1]}

@@ -145,11 +145,11 @@ def _build_fixture_map(fixtures: list, gameweek: int, teams_by_id: dict | None =
             home_team = teams_by_id.get(home_id, {})
 
             # For home team: opponent's away defensive weakness determines scoring ease
-            opp_defence_away = away_team.get("strength_defence_away", 1200)
+            opp_defence_away = away_team.get("strength_defence_away")
             home_fdr = _blend_fdr(home_fdr, opp_defence_away)
 
             # For away team: opponent's home defensive weakness determines scoring ease
-            opp_defence_home = home_team.get("strength_defence_home", 1200)
+            opp_defence_home = home_team.get("strength_defence_home")
             away_fdr = _blend_fdr(away_fdr, opp_defence_home)
 
         # Home team
@@ -160,7 +160,7 @@ def _build_fixture_map(fixtures: list, gameweek: int, teams_by_id: dict | None =
     return fixture_map
 
 
-def _blend_fdr(raw_fdr: int, opponent_strength: int) -> float:
+def _blend_fdr(raw_fdr: int, opponent_strength: object) -> float:
     """
     Blend raw FDR (1-5 scale) with opponent team strength (typically 1000-1400).
 
@@ -169,8 +169,12 @@ def _blend_fdr(raw_fdr: int, opponent_strength: int) -> float:
     40% raw FDR + 60% strength-based difficulty, favouring the dynamic
     strength values which update weekly over static FDR.
     """
-    # Normalize strength to 1-5 scale: 1000→1.0, 1400→5.0
-    strength_normalized = max(1.0, min(5.0, (opponent_strength - 1000) / 100 + 1.0))
+    # Only blend ratings on the calibrated scale. The range check also
+    # rejects NaN and infinities, so bad data cannot become an extreme FDR.
+    if not isinstance(opponent_strength, (int, float)) or not 1000 <= opponent_strength <= 1400:
+        return float(raw_fdr)
+
+    strength_normalized = (opponent_strength - 1000) / 100 + 1.0
     return round(raw_fdr * 0.4 + strength_normalized * 0.6, 2)
 
 
@@ -374,9 +378,9 @@ def _build_reasoning(player: dict, fixtures: list[dict] | None, score: float) ->
         for fixture in fixtures:
             fdr = fixture["fdr"]
             if fdr <= 2:
-                parts.append("easy fixture (FDR %d)" % fdr)
+                parts.append(f"easy fixture (FDR {fdr:g})")
             elif fdr >= 4:
-                parts.append("tough fixture (FDR %d)" % fdr)
+                parts.append(f"tough fixture (FDR {fdr:g})")
             if fixture["is_home"]:
                 parts.append("home advantage")
     else:
