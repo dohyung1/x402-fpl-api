@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.23.0] - 2026-12-28
 
 - Add chip expiry checks, mini-league exposure, a squad dashboard and opt-in local deadline briefs.
 - Validate squad IDs, structure and formation. Restrict personal captain picks to eligible squad members.
