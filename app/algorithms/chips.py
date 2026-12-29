@@ -33,6 +33,7 @@ from app.algorithms.dgw_intel import (
 )
 from app.algorithms.free_hit_plan import compare_weeks, format_draft
 from app.fpl_client import (
+    _next_free_transfers,
     get_bootstrap,
     get_chip_windows,
     get_current_gameweek,
@@ -436,7 +437,9 @@ def _find_optimal_chip_assignment(
     return best_assignment
 
 
-async def get_chip_strategy(team_id: int, free_hit_budget_m: float | None = None) -> dict:
+async def get_chip_strategy(
+    team_id: int, free_hit_budget_m: float | None = None, free_transfers: int | None = None
+) -> dict:
     """
     Recommend the best gameweek for each remaining chip using multi-chip sequencing.
 
@@ -535,8 +538,17 @@ async def get_chip_strategy(team_id: int, free_hit_budget_m: float | None = None
     if "freehit" in windows:
         start, stop = windows["freehit"]
         weeks = [w for w in scan_gws if start <= w <= stop]
+        source = "user_supplied"
+        if free_transfers is None:
+            source = "estimated_from_published_history"
+            free_transfers = _next_free_transfers(
+                bootstrap,
+                history_data,
+                picks_data.get("entry_history", {}) if current_gw == squad_gw else {},
+                current_gw,
+            )
         comparison, drafts = await compare_weeks(
-            team_id, squad_gw, picks_data, bootstrap, fixtures, weeks, free_hit_budget_m
+            team_id, squad_gw, picks_data, bootstrap, fixtures, weeks, free_hit_budget_m, free_transfers, source
         )
         for week, draft in drafts.items():
             gw_stats[week]["gain"] = draft["gain"]
@@ -630,7 +642,9 @@ async def get_chip_strategy(team_id: int, free_hit_budget_m: float | None = None
             if stats["blank_teams"] > 0:
                 reasoning_parts.append(f"{stats['blank_teams']} teams have no fixture (blank GW)")
             if best_gw in drafts:
-                reasoning_parts.append(f"Estimated gain vs best unchanged XI: {score:+.2f} points including captaincy")
+                reasoning_parts.append(
+                    f"Estimated gain vs regular XI with available free transfers: {score:+.2f} points including captaincy"
+                )
             else:
                 reasoning_parts.append("Fixture-only fallback. Personal comparison unavailable")
             if stats["dgw_teams"] > 0:

@@ -112,7 +112,7 @@ def _purchase_prices(transfers: list, free_hits: set[int], picks_gw: int) -> dic
     return prices
 
 
-async def _budget_history(team_id: int, picks_gw: int) -> tuple[set[int], dict[int, int]]:
+async def _budget_history(team_id: int, picks_gw: int, *, squad: dict | None = None) -> tuple[set[int], dict[int, int]]:
     """Optional enrichment. Missing chip data makes even plausible purchases unsafe."""
     history, transfers = await asyncio.gather(
         get_team_history(team_id), get_manager_transfers(team_id), return_exceptions=True
@@ -130,7 +130,23 @@ async def _budget_history(team_id: int, picks_gw: int) -> tuple[set[int], dict[i
     if not isinstance(transfers, list):
         return free_hits, {}
     try:
-        return free_hits, _purchase_prices(transfers, free_hits, picks_gw)
+        prices = _purchase_prices(transfers, free_hits, picks_gw)
+        if squad and squad.keys() - prices.keys():
+            touched = {
+                move[field]
+                for move in transfers
+                if move["event"] <= picks_gw and move["event"] not in free_hits
+                for field in ("element_in", "element_out")
+            }
+            (initial,) = await asyncio.gather(get_team_picks(team_id, 1), return_exceptions=True)
+            if isinstance(initial, dict):
+                owned = {pick.get("element") for pick in initial.get("picks", []) if isinstance(pick, dict)}
+                for pid in owned.intersection(squad) - touched:
+                    change = squad[pid].get("cost_change_start")
+                    market = squad[pid].get("now_cost")
+                    if type(change) is int and _positive_int(market) and market > change:
+                        prices[pid] = market - change
+        return free_hits, prices
     except (KeyError, TypeError):
         return free_hits, {}
 

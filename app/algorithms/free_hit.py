@@ -168,25 +168,8 @@ def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths) -
     if type(budget_tenths) is not int or budget_tenths <= 0:
         return {"error": "Missing or invalid Free Hit budget"}
 
-    schedule, played = _schedule(bootstrap, fixtures, gameweek)
-    valid_clubs = {team["id"] for team in bootstrap.get("teams", [])} or set(schedule)
-    scores = {i: _points(p, schedule, played) if clubs[i] in valid_clubs else 0 for i, p in players.items()}
+    scores, pool = _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions)
     baseline = _best_lineup(squad, players, scores)[0]
-    pool = {
-        i
-        for i, p in players.items()
-        if type(i) is int
-        and i > 0
-        and selectable(p)
-        and type(costs[i]) is int
-        and costs[i] > 0
-        and positions[i] in QUOTA
-        and type(clubs[i]) is int
-        and clubs[i] > 0
-        and clubs[i] in valid_clubs
-        and schedule.get(clubs[i])
-        and ("minutes" not in p or int(p["minutes"] or 0) > 0)
-    }
     candidates = _search(pool, scores, costs, positions, clubs, budget_tenths)
     if squad <= pool and max(Counter(clubs[i] for i in squad).values()) <= 3:
         candidates.append(tuple(sorted(squad)))
@@ -209,3 +192,101 @@ def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths) -
                 "cost_tenths": cost,
             }
     return result if best else {"error": "No affordable legal Free Hit squad with 11 projected starters found"}
+
+
+def _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions):
+    schedule, played = _schedule(bootstrap, fixtures, gameweek)
+    valid_clubs = {team["id"] for team in bootstrap.get("teams", [])} or set(schedule)
+    scores = {i: _points(p, schedule, played) if clubs[i] in valid_clubs else 0 for i, p in players.items()}
+    pool = {
+        i
+        for i, p in players.items()
+        if type(i) is int
+        and i > 0
+        and selectable(p)
+        and type(costs[i]) is int
+        and costs[i] > 0
+        and positions[i] in QUOTA
+        and type(clubs[i]) is int
+        and clubs[i] > 0
+        and clubs[i] in valid_clubs
+        and schedule.get(clubs[i])
+        and ("minutes" not in p or int(p["minutes"] or 0) > 0)
+    }
+    return scores, pool
+
+
+def normal_week(bootstrap, fixtures, ids, week, bank, sales, free_transfers):
+    """Best unchanged XI or legal free moves. One move is exact, larger batches use a beam."""
+    players = {p["id"]: p for p in bootstrap["elements"]}
+    clubs = {i: p["team"] for i, p in players.items()}
+    costs = {i: p.get("now_cost") or 0 for i, p in players.items()}
+    roles = {i: p["element_type"] for i, p in players.items()}
+    scores, pool = _week_pool(bootstrap, fixtures, week, players, clubs, costs, roles)
+    original = frozenset(ids)
+    by_role = {}
+    for role in QUOTA:
+        group = [j for j in pool - original if roles[j] == role]
+        by_role[role] = sorted(group, key=lambda j: (-scores[j], costs[j], j))
+
+    total, xi, bench, captain = _best_lineup(original, players, scores)
+    result = dict(points=total / 100, starting_xi=xi, bench=bench, captain_id=captain, moves=[], bank_tenths=bank)
+    if not free_transfers or type(bank) is not int or bank < 0:
+        return result
+    best = (total, 0, bank)
+    beam = [(original, bank, ())]
+    for depth in range(free_transfers):
+        states = {}
+        remaining = free_transfers - depth - 1
+        for squad, cash, moves in beam:
+            counts = Counter(clubs[i] for i in squad)
+            for out in sorted(squad & sales.keys()):
+                available = cash + sales[out]
+                role = roles[out]
+                options = [
+                    j
+                    for j in by_role[role]
+                    if j not in squad
+                    and scores[j]
+                    and costs[j] <= available
+                    and counts[clubs[j]] - (clubs[out] == clubs[j]) < 3
+                ]
+                # With no further moves, a higher projection at the same position
+                # dominates every lower one. Earlier moves can also free funds.
+                shortlist = options[:1]
+                if remaining:
+                    shortlist = sorted(set(options[:4] + sorted(options, key=lambda j: (costs[j], -scores[j], j))[:3]))
+                for incoming in shortlist:
+                    next_ids = (squad - {out}) | {incoming}
+                    if next_ids in states:
+                        continue
+                    if any(
+                        count - (club == clubs[out]) + (club == clubs[incoming]) > 3 for club, count in counts.items()
+                    ):
+                        continue
+                    leftover = available - costs[incoming]
+                    changes = moves + ((out, incoming),)
+                    value, xi, bench, captain = _best_lineup(next_ids, players, scores)
+                    states[next_ids] = (value, leftover, changes)
+                    key = (value, -len(changes), leftover)
+                    if key > best:
+                        best = key
+                        result = dict(
+                            points=value / 100,
+                            starting_xi=xi,
+                            bench=bench,
+                            captain_id=captain,
+                            moves=list(changes),
+                            bank_tenths=leftover,
+                        )
+        if not states:
+            break
+        # Preserve budget-releasing moves as well as immediate points leaders.
+        beam = []
+        for weight in (0, 8, 25):
+            ranked = sorted(states, key=lambda ids: -(states[ids][0] + weight * states[ids][1]))
+            for group in ranked[:8]:
+                state = (group, *states[group][1:])
+                if state not in beam:
+                    beam.append(state)
+    return result
