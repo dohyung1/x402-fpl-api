@@ -5,6 +5,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -12,6 +13,7 @@ from tempfile import NamedTemporaryFile
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.algorithms import projections  # noqa: E402
 from app.fpl_client import get_bootstrap, get_fixtures  # noqa: E402
 from app.replay import load_snapshot  # noqa: E402
 
@@ -42,6 +44,26 @@ def save_json(path: Path, data: dict) -> None:
     Path(tmp.name).replace(path)
 
 
+def freeze(bootstrap: dict, fixtures: list, gw: int) -> dict:
+    """Record the actual component forecast before outcomes exist. No user or manager data."""
+    from math import isfinite
+
+    context = projections.build_context(bootstrap, fixtures, gw)
+    points = {}
+    for player in bootstrap["elements"]:
+        value = projections.project(player, context, history=None)["points"]
+        key = str(player["id"])
+        if key in points or type(value) not in (float, int) or not isfinite(value):
+            raise ValueError("Invalid or duplicate player projection")
+        points[key] = value
+    if not points:
+        raise ValueError("Empty forecast")
+    version = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["version"]
+    return {"version": version, "points": points}
+
+
 async def take_snapshot(gw: int | None = None, backfill: bool = False) -> Path | None:
     bootstrap = await get_bootstrap()
     events = bootstrap["events"]
@@ -64,6 +86,12 @@ async def take_snapshot(gw: int | None = None, backfill: bool = False) -> Path |
         return path
 
     fixtures = await get_fixtures()
+    forecast = {}
+    if not backfill and in_window(target, datetime.now(UTC)):
+        forecast["forecast"] = freeze(bootstrap, fixtures, target["id"])
+    elif not backfill:
+        print("Deadline passed during fetch.")
+        return None
     captured = datetime.now(UTC)
     if not backfill and not in_window(target, captured):
         print("Deadline passed during capture.")
@@ -85,6 +113,7 @@ async def take_snapshot(gw: int | None = None, backfill: bool = False) -> Path |
             "teams": bootstrap["teams"],
             "events": events,
             "fixtures": fixtures,
+            **forecast,
         },
     )
     print(f"Saved {path}")

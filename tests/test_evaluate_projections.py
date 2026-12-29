@@ -178,3 +178,46 @@ async def test_refresh_reuses_only_valid_outcomes(archive):
     await ev.refresh(results)
     assert calls.count("event/1/live/") == 2
     assert ev.evaluate(results)["model"]["n"] == 2
+
+
+async def test_frozen_scores_do_not_change_when_model_changes(archive, monkeypatch):
+    results, save, _, _ = archive
+    save(1, forecast={"version": "0.30.0", "points": {"2": 0.0, "1": 5.0}})
+    save(2)
+    await ev.refresh(results)
+    monkeypatch.setattr(ev.projections, "project", lambda *a, **k: {"points": 10})
+    report = ev.evaluate(results)
+    assert report["model"]["mae"] == 7.5
+    frozen = report["frozen"]
+    assert frozen["model"] == {"n": 2, "mae": 0, "bias": 0}
+    assert frozen["weeks_scored"] == frozen["missing_or_invalid_forecasts"] == 1
+    assert frozen["gameweeks"][0]["version"] == "0.30.0"
+    assert frozen["vs_baselines"]["ep_next"] == {
+        "weeks": 1,
+        "weeks_better": 1,
+        "weeks_worse": 0,
+        "mean_mae_improvement": 1,
+    }
+    assert "secret" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("points", [{"1": 1}, {"1": 1, "2": True}, {"1": 1, "2": None}, {"1": 1, "3": 2}])
+async def test_bad_record_never_becomes_frozen_result(archive, points):
+    results, save, _, _ = archive
+    save(1, forecast={"version": "0.30.0", "points": points})
+    await ev.refresh(results)
+    frozen = ev.evaluate(results)["frozen"]
+    assert frozen["weeks_scored"] == 0
+    assert frozen["vs_baselines"]["ppg"]["mean_mae_improvement"] is None
+
+
+async def test_freeze_uses_only_snapshot_data(archive):
+    from scripts import snapshot_gw
+
+    _, save, _, _ = archive
+    save(1)
+    data = json.loads((ev.replay.SNAPSHOT_DIR / "2023/gw_01.json").read_text())
+    frozen = snapshot_gw.freeze(data, data["fixtures"], 1)
+    assert frozen["version"]
+    assert set(frozen["points"]) == {"1", "2"}
+    assert "secret" not in json.dumps(frozen)

@@ -75,3 +75,25 @@ jobs:
 
           asyncio.run(smoke())
           PY
+          export HOME="$RUNNER_TEMP/smoke-home"
+          mkdir -p "$HOME"
+          clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 0'
+          FPL_USAGE_STATS=1 clean/bin/python -I - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from mcp.client import Client
+          from mcp.client.stdio import StdioServerParameters
+
+          async def smoke():
+              params = StdioServerParameters(
+                  command=str(Path("clean/bin/fpl-intelligence").resolve()),
+                  env={"HOME": str(Path.home()), "FPL_USAGE_STATS": "1"},
+              )
+              async with Client(params, read_timeout_seconds=20) as client:
+                  await client.call_tool("captain_pick", {"gameweek": 0})
+
+          asyncio.run(smoke())
+          PY
+          clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 1 and .successful_calls == 0'
+          clean/bin/fpl-intelligence --clear-usage
+          clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 0'

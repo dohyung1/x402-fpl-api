@@ -25,15 +25,38 @@ Usage:
 import argparse
 import asyncio
 import logging
+import os
 
-from mcp.server import MCPServer
+from mcp.server import MCPServer, MethodMiddleware
 
 from app.dashboard import PUBLIC_FPL_READ, register_dashboard
 
 logger = logging.getLogger("fpl-intelligence")
 
+
+class LocalUsage(MethodMiddleware):
+    """Count external tool calls only. Nested Python calls and discovery are not usage."""
+
+    async def on_call_tool(self, ctx, params, call_next):
+        from app import usage
+
+        success = False
+        try:
+            result = await call_next(ctx, params)
+            payload = getattr(result, "structured_content", None) or {}
+            success = not (getattr(result, "is_error", False) or payload.get("isError") or payload.get("error"))
+            return result
+        finally:
+            try:
+                await asyncio.to_thread(usage.record, params.name, success)
+            except Exception:
+                # Never change MCP results or echo tool parameters on a metrics failure.
+                logger.debug("Local usage counters unavailable")
+
+
 mcp = MCPServer(
     "FPL Intelligence",
+    middleware=[LocalUsage()] if os.getenv("FPL_USAGE_STATS") == "1" else [],
     instructions=(
         "You are an expert Fantasy Premier League analyst. "
         "Use these tools to answer FPL questions with data-backed recommendations. "
@@ -1038,6 +1061,8 @@ def main() -> None:
     """Run over stdio by default, or serve Streamable HTTP on loopback."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--usage", action="store_true", help="Print local usage counts as JSON")
+    mode.add_argument("--clear-usage", action="store_true", help="Clear local usage counts")
     mode.add_argument("--setup", action="store_true", help="Configure Claude Desktop")
     mode.add_argument("--http", action="store_true", help="Serve MCP at http://127.0.0.1:8000/mcp")
     mode.add_argument(
@@ -1048,7 +1073,20 @@ def main() -> None:
     if args.port is not None and (not args.http or not 1 <= args.port <= 65535):
         parser.error("--port requires --http and a port between 1 and 65535")
 
-    if args.briefing is not None:
+    if args.usage or args.clear_usage:
+        import json
+        import sqlite3
+
+        from app import usage
+
+        try:
+            if args.clear_usage:
+                usage.clear()
+            else:
+                print(json.dumps(usage.summary(), indent=2))
+        except (OSError, sqlite3.Error, RuntimeError):
+            parser.exit(1, "Could not access local usage counters.\n")
+    elif args.briefing is not None:
         from pathlib import Path
 
         from app.briefing import save_briefing

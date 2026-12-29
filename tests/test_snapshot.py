@@ -36,11 +36,14 @@ def api(tmp_path, monkeypatch):
     return data
 
 
-async def test_full_snapshot_and_refresh(api, tmp_path):
+async def test_full_snapshot_and_refresh(api, tmp_path, monkeypatch):
+    forecast = {"version": "test", "points": {"1": 3.0}}
+    monkeypatch.setattr(snapshot, "freeze", Mock(return_value=forecast))
     path = await snapshot.take_snapshot()
     assert path == tmp_path / "data/snapshots/2026/gw_09.json"
     assert json.loads(path.read_text()) == {
         **api,
+        "forecast": forecast,
         "fixtures": [{"event": 8}, {"event": 9}],
         "season": "2026",
         "gameweek": 9,
@@ -124,3 +127,10 @@ async def test_no_historical_snapshot_skipped(api, monkeypatch):
     monkeypatch.setattr(snapshot.subprocess, "run", runner)
     await snapshot.process_finished()
     runner.assert_not_called()
+
+
+async def test_never_save_if_computation_crosses_deadline(api, monkeypatch):
+    monkeypatch.setattr(snapshot, "freeze", Mock(return_value={"version": "a", "points": {"1": 2.0}}))
+    snapshot.datetime.now.side_effect = [NOW, NOW, NOW + timedelta(days=1)]
+    assert await snapshot.take_snapshot() is None
+    assert not snapshot.SNAPSHOT_DIR.exists()

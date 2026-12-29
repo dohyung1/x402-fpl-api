@@ -17,6 +17,7 @@ import asyncio
 
 from app.algorithms import INJURY_STATUSES, POSITION_MAP
 from app.algorithms.news import get_player_news, has_negative_news
+from app.algorithms.validation import validate_squad
 from app.fpl_client import (
     get_bootstrap,
     get_current_gameweek,
@@ -120,6 +121,11 @@ async def get_squad_scout(team_id: int) -> dict:
     players_by_id = {p["id"]: p for p in bootstrap["elements"]}
     teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
 
+    errors = validate_squad(picks_data.get("picks"), players_by_id, teams_by_id)
+    if errors:
+        return {"error": "Invalid squad", "squad_valid": False, "validation_errors": errors}
+    scheduled = {f[side] for f in fixtures if f.get("event") == next_gw for side in ("team_h", "team_a")}
+
     # Analyse each squad player
     squad_report = []
     blank_warnings = []
@@ -128,9 +134,7 @@ async def get_squad_scout(team_id: int) -> dict:
     best_ep_next = []
 
     for pick in picks_data.get("picks", []):
-        p = players_by_id.get(pick["element"])
-        if not p:
-            continue
+        p = players_by_id[pick["element"]]
 
         team = teams_by_id.get(p["team"], {})
         ep_next = float(p.get("ep_next") or 0)
@@ -138,6 +142,7 @@ async def get_squad_scout(team_id: int) -> dict:
         is_starter = pick["position"] <= 11
 
         player_info = {
+            "id": p["id"],
             "name": p["web_name"],
             "team": team.get("short_name", "?"),
             "position": POSITION_MAP.get(p["element_type"], "?"),
@@ -155,17 +160,16 @@ async def get_squad_scout(team_id: int) -> dict:
         if risks:
             risk_notes = [r.get("notes", "") for r in risks]
             player_info["scout_risks"] = risk_notes
-            if is_starter:
-                for r in risks:
-                    if "blank" in r.get("property", "").lower() or "no" in r.get("notes", "").lower():
-                        blank_warnings.append(
-                            {
-                                "name": p["web_name"],
-                                "team": team.get("short_name", "?"),
-                                "note": r.get("notes", ""),
-                                "gameweek": r.get("gameweek"),
-                            }
-                        )
+        if scheduled and is_starter and p["team"] not in scheduled:
+            blank_warnings.append(
+                {
+                    "id": p["id"],
+                    "name": p["web_name"],
+                    "team": team["short_name"],
+                    "gameweek": next_gw,
+                    "note": f"No scheduled fixture in GW{next_gw}",
+                }
+            )
 
         # Set piece duties — per-player detail
         corners_order = p.get("corners_and_indirect_freekicks_order")
@@ -259,7 +263,8 @@ async def get_squad_scout(team_id: int) -> dict:
             if has_negative_news(p) and is_starter:
                 player_info["news_risk"] = True
 
-        best_ep_next.append((ep_next, player_info))
+        if p["team"] in scheduled and p.get("status") not in INJURY_STATUSES:
+            best_ep_next.append((ep_next, player_info))
         squad_report.append(player_info)
 
     # Sort by ep_next to find best captain option
@@ -272,7 +277,7 @@ async def get_squad_scout(team_id: int) -> dict:
     ep_captain_suggestion = None
     if best_ep_next and current_captain:
         best = best_ep_next[0][1]
-        if best["name"] != current_captain["name"] and best_ep_next[0][0] > (current_captain.get("ep_next") or 0):
+        if best["id"] != current_captain["id"] and best_ep_next[0][0] > (current_captain.get("ep_next") or 0):
             ep_captain_suggestion = {
                 "current_captain": current_captain["name"],
                 "current_captain_ep": current_captain.get("ep_next", 0),
@@ -285,7 +290,7 @@ async def get_squad_scout(team_id: int) -> dict:
     squad_ids = {pick["element"] for pick in picks_data.get("picks", [])}
     external_set_piece = []
     for p in bootstrap["elements"]:
-        if p["id"] in squad_ids:
+        if p["id"] in squad_ids or p["team"] not in scheduled:
             continue
         if p.get("status") in INJURY_STATUSES:
             continue
@@ -305,6 +310,7 @@ async def get_squad_scout(team_id: int) -> dict:
             if ep >= 3.0:  # only show high-EP targets
                 external_set_piece.append(
                     {
+                        "id": p["id"],
                         "name": p["web_name"],
                         "team": team.get("short_name", "?"),
                         "position": POSITION_MAP.get(p["element_type"], "?"),
@@ -322,6 +328,7 @@ async def get_squad_scout(team_id: int) -> dict:
         "gameweek": current_gw,
         "next_gameweek": next_gw,
         "squad_size": len(squad_report),
+        "squad_valid": True,
         "squad_report": squad_report,
         "num_suspension_warnings": len(yellow_card_risks),
         "suspension_warnings": yellow_card_risks,
@@ -329,16 +336,16 @@ async def get_squad_scout(team_id: int) -> dict:
             "blank_gw_warnings": blank_warnings,
             "ep_captain_suggestion": ep_captain_suggestion,
             "ep_rankings": [
-                {"name": p["name"], "team": p["team"], "ep_next": ep, "starter": p["starter"]}
+                {"id": p["id"], "name": p["name"], "team": p["team"], "ep_next": ep, "starter": p["starter"]}
                 for ep, p in best_ep_next[:5]
             ],
             "set_piece_takers_in_squad": set_piece_takers,
             "set_piece_targets_outside_squad": external_set_piece[:5],
             "yellow_card_risks": yellow_card_risks,
         },
-        "summary": _build_summary(
-            blank_warnings, ep_captain_suggestion, set_piece_takers, yellow_card_risks, best_ep_next
-        ),
+        "summary": "No schedule available for the target gameweek."
+        if not scheduled
+        else _build_summary(blank_warnings, ep_captain_suggestion, set_piece_takers, yellow_card_risks, best_ep_next),
     }
 
 

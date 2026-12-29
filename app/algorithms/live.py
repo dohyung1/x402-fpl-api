@@ -143,8 +143,13 @@ def build_bps_data(
     # Live stats are GW totals. Only use them directly for a single started match.
     fixture_live = defaultdict(dict)
     confirmed = defaultdict(dict)
+    participants = defaultdict(set)
     for pid, el in live_elements.items():
         ids = started_by_team.get(players_by_id.get(pid, {}).get("team"), [])
+        if el.get("stats", {}).get("minutes", 0) <= 0:
+            continue
+        for fid in ids:
+            participants[fid].add(pid)
         if len(ids) == 1:
             fixture_live[ids[0]][pid] = el
         for entry in el.get("explain", []):
@@ -152,6 +157,10 @@ def build_bps_data(
             if fid not in ids:
                 continue
             values = {stat["identifier"]: stat.get("value", stat.get("points", 0)) for stat in entry["stats"]}
+            if values.get("minutes") == 0:
+                participants[fid].discard(pid)
+                fixture_live[fid].pop(pid, None)
+                continue
             if "bps" in values:
                 fixture_live[fid][pid] = {"stats": {"bps": values["bps"], "minutes": values.get("minutes", 1)}}
             if values.get("bonus"):
@@ -165,10 +174,12 @@ def build_bps_data(
                 continue
             for row in stat.get("h", []) + stat.get("a", []):
                 pid = row["element"]
+                if pid not in participants[fid]:
+                    continue
                 if stat["identifier"] == "bonus":
                     if row["value"]:
                         confirmed[pid][fid] = row["value"]
-                elif live_elements.get(pid, {}).get("stats", {}).get("minutes", 1) > 0:
+                else:
                     fixture_live[fid][pid] = {"stats": {"bps": row["value"], "minutes": 1}}
 
     # Calculate BPS for each fixture
@@ -242,16 +253,39 @@ def build_bps_data(
             }
         )
 
+    finished_ids = {m["fixture_id"] for m in match_bps if m["status"] == "finished"}
     for pid, summary in all_player_bonus.items():
-        # A confirmed first match must not suppress the second match's projection.
-        included = live_elements.get(pid, {}).get("stats", {}).get("bonus", 0)
-        for match in summary["fixtures"]:
-            award = confirmed[pid].get(match["fixture_id"], 0)
+        # Account for posted awards even when that fixture has no BPS rows.
+        included = live_elements[pid]["stats"].get("bonus", 0)
+        paid = set()
+        for fid, award in confirmed[pid].items():
             if 0 < award <= included:
-                match["projected_bonus"] = 0
+                paid.add(fid)
                 included -= award
-        pending = sum(m["projected_bonus"] for m in summary["fixtures"])
-        summary["projected_bonus"] = max(0, pending - included)
+
+        # Aggregate-only awards belong to completed games before any live game.
+        ids = started_by_team[players_by_id[pid]["team"]]
+        completed = finished_ids.intersection(ids) - paid
+        if included and (len(completed) == 1 or len(ids) == 1):
+            paid.update(completed or ids)
+            included = 0
+
+        for match in summary["fixtures"]:
+            if match["fixture_id"] in paid:
+                match["projected_bonus"] = 0
+            elif included:
+                deducted = min(included, match["projected_bonus"])
+                match["projected_bonus"] -= deducted
+                included -= deducted
+        summary["projected_bonus"] = sum(m["projected_bonus"] for m in summary["fixtures"])
+
+    # Match rankings and player breakdowns report the same remaining bonus.
+    for match in match_bps:
+        for row in match["top_bps"]:
+            breakdown = all_player_bonus[row["element_id"]]["fixtures"]
+            row["projected_bonus"] = next(
+                m["projected_bonus"] for m in breakdown if m["fixture_id"] == match["fixture_id"]
+            )
 
     return match_bps, all_player_bonus
 
@@ -304,6 +338,16 @@ async def get_live_points(team_id: int) -> dict:
     # Build live stats map: element_id → live stats
     live_elements = {el["id"]: el for el in live_data.get("elements", [])}
 
+    # Event status can cover only the first day of a double gameweek.
+    status_entries = [s for s in event_status.get("status", []) if s.get("event", current_gw) == current_gw]
+    current_fixtures = [f for f in fixtures if f.get("event") == current_gw]
+    bonus_confirmed = (
+        bool(status_entries)
+        and all(s.get("bonus_added", False) for s in status_entries)
+        and bool(current_fixtures)
+        and all(f.get("finished") or f.get("finished_provisional") for f in current_fixtures)
+    )
+
     # Build BPS rankings for all fixtures
     match_bps, all_player_bonus = build_bps_data(
         fixtures=fixtures,
@@ -312,6 +356,16 @@ async def get_live_points(team_id: int) -> dict:
         players_by_id=players_by_id,
         teams=teams,
     )
+
+    if bonus_confirmed:
+        # Once all awards are posted even a zero award overrides the BPS ranking.
+        for summary in all_player_bonus.values():
+            summary["projected_bonus"] = 0
+            for match in summary["fixtures"]:
+                match["projected_bonus"] = 0
+        for match in match_bps:
+            for row in match["top_bps"]:
+                row["projected_bonus"] = 0
 
     active_chip = picks_data.get("active_chip")
 
@@ -337,7 +391,7 @@ async def get_live_points(team_id: int) -> dict:
 
         confirmed_bonus = live_elements.get(element_id, {}).get("stats", {}).get("bonus", 0)
         projected_bonus = bonus_info["projected_bonus"] if bonus_info else 0
-        bonus_status = "confirmed" if confirmed_bonus and not projected_bonus else "projected"
+        bonus_status = "confirmed" if bonus_confirmed or (confirmed_bonus and not projected_bonus) else "projected"
 
         return {
             "element_id": element_id,
@@ -432,13 +486,6 @@ async def get_live_points(team_id: int) -> dict:
                 "team": teams.get(top_p.get("team"), {}).get("short_name", "?"),
                 "points": live_points_for(top_element_id),
             }
-
-    # Bonus points status from event-status endpoint
-    bonus_confirmed = False
-    status_entries = event_status.get("status", [])
-    if status_entries:
-        # All days must have bonus_added=True for bonus to be fully confirmed
-        bonus_confirmed = all(s.get("bonus_added", False) for s in status_entries)
 
     return {
         "team_id": team_id,

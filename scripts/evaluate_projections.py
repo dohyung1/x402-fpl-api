@@ -195,10 +195,40 @@ def _score(snapshot, actuals):
     return rows
 
 
+def frozen_rows(snapshot, scored):
+    """A historic release is evaluated only with its complete recorded predictions."""
+    forecast = snapshot.get("forecast")
+    if not isinstance(forecast, dict) or not isinstance(forecast.get("version"), str) or not forecast["version"]:
+        return None
+    points = forecast.get("points")
+    ids = [str(p["id"]) for p in snapshot["elements"]]
+    if not isinstance(points, dict) or set(points) != set(ids):
+        return None
+    if any(type(p) not in (float, int) or not math.isfinite(p) for p in points.values()):
+        return None
+    return [dict(row, model=points[key]) for row, key in zip(scored, ids, strict=True)]
+
+
+def weekly_comparison(weeks, name):
+    """Equal weight per gameweek, comparing identical player pools within a week."""
+    gaps = []
+    for week in weeks:
+        baseline = week["baselines"][name]
+        if baseline["n"]:
+            gaps.append(baseline["mae"] - baseline["paired_model"]["mae"])
+    return {
+        "weeks": len(gaps),
+        "weeks_better": sum(g > 1e-9 for g in gaps),
+        "weeks_worse": sum(g < -1e-9 for g in gaps),
+        "mean_mae_improvement": fmean(gaps) if gaps else None,
+    }
+
+
 def evaluate(results_root=RESULTS):
     paths = sorted(replay.SNAPSHOT_DIR.glob("[0-9][0-9][0-9][0-9]/gw_[0-9][0-9].json"))
     skipped = Counter()
     weeks, rows = [], []
+    original_weeks, originals = [], []
     eligible_players = 0
     now = datetime.now(UTC)
     for path in paths:
@@ -234,7 +264,25 @@ def evaluate(results_root=RESULTS):
         scored = _score(snapshot, result["points"])
         weeks.append({"season": season, "gameweek": gw, **summarize(scored)})
         rows.extend(scored)
+        saved = frozen_rows(snapshot, scored)
+        if saved is not None:
+            original_weeks.append(
+                {
+                    "season": season,
+                    "gameweek": gw,
+                    "version": snapshot["forecast"]["version"],
+                    **summarize(saved),
+                }
+            )
+            originals.extend(saved)
     return {
+        "frozen": {
+            "weeks_scored": len(original_weeks),
+            "missing_or_invalid_forecasts": len(weeks) - len(original_weeks),
+            "gameweeks": original_weeks,
+            "vs_baselines": {name: weekly_comparison(original_weeks, name) for name in ("ppg", "ep_next")},
+            **summarize(originals),
+        },
         "coverage": {
             "snapshots": len(paths),
             "weeks_scored": len(weeks),

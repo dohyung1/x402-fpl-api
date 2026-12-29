@@ -324,6 +324,7 @@ async def get_transfer_suggestions(
 
     squad_overview = [
         {
+            "id": s["id"],
             "name": s["name"],
             "team": s["team"],
             "position": s["position"],
