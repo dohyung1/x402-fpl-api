@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.26.0] - 2026-12-29
+
+- Add experimental position-aware point projections with scoring breakdowns and opt-in Free Hit modeling.
+
 ## [0.25.0] - 2026-12-29
 
 - Compare two Free Hit timings with available transfers and estimated resale proceeds. Add defensive_analysis with completed-match samples and venue splits.

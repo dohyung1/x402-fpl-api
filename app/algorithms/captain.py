@@ -42,7 +42,9 @@ Weights tuned against GW1-29 actuals via scripts/backtest.py.
 import logging
 
 from app.algorithms import INJURY_STATUSES, POSITION_MAP, detect_streak, selectable
+from app.algorithms.forecast import preview
 from app.algorithms.news import format_news_for_reasoning, news_penalty_score
+from app.algorithms.projections import build_context
 from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek
 
 logger = logging.getLogger(__name__)
@@ -454,6 +456,7 @@ async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict
     teams = {t["id"]: t for t in bootstrap["teams"]}
     fixture_map = _build_fixture_map(fixtures, gameweek, teams_by_id=teams)
 
+    context = build_context(bootstrap, fixtures, gameweek)
     top = rank_captains(bootstrap["elements"], fixture_map, top_n)
     picks = []
     for score, player, player_fixtures in top:
@@ -492,6 +495,7 @@ async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict
         picks.append(
             {
                 "rank": len(picks) + 1,
+                "experimental_projection": preview(player, context),
                 "player": {
                     "id": player["id"],
                     "name": player["web_name"],
