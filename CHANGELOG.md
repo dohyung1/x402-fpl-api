@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.32.1] - 2026-12-29
+
+- Offer weekly reporting once during interactive Claude Desktop setup. Press Enter to decline. Existing choices are respected and automated installs stay unattended.
+
 ## [0.32.0] - 2026-12-29
 
 - Add optional weekly participation reports with separate consent, weekly retry tokens and local controls. Default settings send no reports.
