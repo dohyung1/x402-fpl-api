@@ -438,7 +438,10 @@ def _find_optimal_chip_assignment(
 
 
 async def get_chip_strategy(
-    team_id: int, free_hit_budget_m: float | None = None, free_transfers: int | None = None
+    team_id: int,
+    free_hit_budget_m: float | None = None,
+    free_transfers: int | None = None,
+    projection_model: str = "form",
 ) -> dict:
     """
     Recommend the best gameweek for each remaining chip using multi-chip sequencing.
@@ -548,7 +551,16 @@ async def get_chip_strategy(
                 current_gw,
             )
         comparison, drafts = await compare_weeks(
-            team_id, squad_gw, picks_data, bootstrap, fixtures, weeks, free_hit_budget_m, free_transfers, source
+            team_id,
+            squad_gw,
+            picks_data,
+            bootstrap,
+            fixtures,
+            weeks,
+            free_hit_budget_m,
+            free_transfers,
+            source,
+            projection_model,
         )
         for week, draft in drafts.items():
             gw_stats[week]["gain"] = draft["gain"]

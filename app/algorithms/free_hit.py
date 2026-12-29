@@ -6,6 +6,7 @@ from itertools import chain
 from app.algorithms import selectable
 from app.algorithms.captain import _blend_fdr
 from app.algorithms.hit_analyzer import _project_expected_points
+from app.algorithms.projections import build_context, project
 
 QUOTA = {1: 2, 2: 5, 3: 5, 4: 3}
 MANDATORY = (4, 3, 3, 2, 2, 2, 1)
@@ -156,7 +157,7 @@ def _search(pool, scores, costs, positions, clubs, budget):
     return [state[3] for state in beam]
 
 
-def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths) -> dict:
+def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths, *, components=False) -> dict:
     """Return player IDs and captain-inclusive projections, or an error message."""
     players = {p["id"]: p for p in bootstrap["elements"]}
     positions = {i: p["element_type"] for i, p in players.items()}
@@ -168,7 +169,7 @@ def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths) -
     if type(budget_tenths) is not int or budget_tenths <= 0:
         return {"error": "Missing or invalid Free Hit budget"}
 
-    scores, pool = _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions)
+    scores, pool = _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions, components)
     baseline = _best_lineup(squad, players, scores)[0]
     candidates = _search(pool, scores, costs, positions, clubs, budget_tenths)
     if squad <= pool and max(Counter(clubs[i] for i in squad).values()) <= 3:
@@ -194,7 +195,7 @@ def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths) -
     return result if best else {"error": "No affordable legal Free Hit squad with 11 projected starters found"}
 
 
-def _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions):
+def _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions, components):
     schedule, played = _schedule(bootstrap, fixtures, gameweek)
     valid_clubs = {team["id"] for team in bootstrap.get("teams", [])} or set(schedule)
     scores = {i: _points(p, schedule, played) if clubs[i] in valid_clubs else 0 for i, p in players.items()}
@@ -213,16 +214,19 @@ def _week_pool(bootstrap, fixtures, gameweek, players, clubs, costs, positions):
         and schedule.get(clubs[i])
         and ("minutes" not in p or int(p["minutes"] or 0) > 0)
     }
+    if components:
+        context = build_context(bootstrap, fixtures, gameweek)
+        scores = {i: max(0, round(100 * project(p, context)["points"])) if i in pool else 0 for i, p in players.items()}
     return scores, pool
 
 
-def normal_week(bootstrap, fixtures, ids, week, bank, sales, free_transfers):
+def normal_week(bootstrap, fixtures, ids, week, bank, sales, free_transfers, *, components=False):
     """Best unchanged XI or legal free moves. One move is exact, larger batches use a beam."""
     players = {p["id"]: p for p in bootstrap["elements"]}
     clubs = {i: p["team"] for i, p in players.items()}
     costs = {i: p.get("now_cost") or 0 for i, p in players.items()}
     roles = {i: p["element_type"] for i, p in players.items()}
-    scores, pool = _week_pool(bootstrap, fixtures, week, players, clubs, costs, roles)
+    scores, pool = _week_pool(bootstrap, fixtures, week, players, clubs, costs, roles, components)
     original = frozenset(ids)
     by_role = {}
     for role in QUOTA:

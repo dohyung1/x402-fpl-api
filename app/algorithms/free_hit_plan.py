@@ -25,7 +25,9 @@ def _budget(ids, players, purchases, bank):
     return total, missing
 
 
-async def compare_weeks(team_id, gw, picks_data, bootstrap, fixtures, weeks, budget_m, free_transfers, ft_source):
+async def compare_weeks(
+    team_id, gw, picks_data, bootstrap, fixtures, weeks, budget_m, free_transfers, ft_source, projection_model="form"
+):
     players = {p["id"]: p for p in bootstrap["elements"]}
     teams = {t["id"]: t for t in bootstrap["teams"]}
     picks = picks_data.get("picks", [])
@@ -48,6 +50,7 @@ async def compare_weeks(team_id, gw, picks_data, bootstrap, fixtures, weeks, bud
     }
     summary = {
         "squad_gameweek": gw,
+        "projection_model": projection_model,
         "budget_m": budget / 10,
         "budget_basis": basis,
         "free_transfers": free_transfers,
@@ -59,11 +62,14 @@ async def compare_weeks(team_id, gw, picks_data, bootstrap, fixtures, weeks, bud
         summary["warning"] = "Bank unavailable. No regular transfers modeled."
     normal = {}
     drafts = {}
+    options = {"components": True} if projection_model == "components" else {}
     for week in weeks:
-        draft = await asyncio.to_thread(optimize_free_hit, bootstrap, fixtures, ids, week, budget)
+        draft = await asyncio.to_thread(optimize_free_hit, bootstrap, fixtures, ids, week, budget, **options)
         if "error" in draft:
             return {**summary, "error": f"GW{week}: {draft['error']}"}, {}
-        plan = await asyncio.to_thread(normal_week, bootstrap, fixtures, ids, week, bank, sales, free_transfers)
+        plan = await asyncio.to_thread(
+            normal_week, bootstrap, fixtures, ids, week, bank, sales, free_transfers, **options
+        )
 
         def player_ref(i):
             return {"player_id": i, "name": players[i]["web_name"], "team": teams[players[i]["team"]]["short_name"]}

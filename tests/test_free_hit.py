@@ -202,3 +202,21 @@ async def test_free_transfer_can_reverse_two_week_timing(league, monkeypatch):
         assert first["normal_week"]["gameweek"] != winning
         assert first["total_points"] == points
         assert max(drafts, key=lambda w: drafts[w]["gain"]) == winning
+
+
+def test_same_component_model_for_baseline_and_free_hit(league):
+    from app.algorithms.forecast import hit_preview, preview
+    from app.algorithms.free_hit import normal_week
+    from app.algorithms.projections import build_context
+
+    b, fixtures, ids = league
+    normal = normal_week(b, fixtures, ids, 10, 0, {}, 0, components=True)
+    draft = optimize_free_hit(b, fixtures, ids, 10, 750, components=True)
+    assert draft["baseline_points"] == normal["points"] > 0
+    context = build_context(b, fixtures, 10)
+    points = {p["id"]: preview(p, context)["points"] for p in b["elements"]}
+    scored = [*normal["starting_xi"], normal["captain_id"]]
+    assert sum(points[i] for i in scored) == pytest.approx(normal["points"], abs=0.01)
+    sold, bought = b["elements"][:2]
+    hit = hit_preview(b, fixtures, 10, 1, sold, bought)
+    assert hit["net_after_hit"] == round(points[2] - points[1] - 4, 2)

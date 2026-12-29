@@ -16,7 +16,9 @@ from app.algorithms.captain import (
     _build_fixture_map,
     _score_player,
 )
+from app.algorithms.forecast import preview
 from app.algorithms.news import get_player_news
+from app.algorithms.projections import build_context
 from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek, get_player_summary
 
 
@@ -260,6 +262,7 @@ async def compare_players(
         player["id"]: _calc_home_away_form(summary) for (_, player, _), summary in zip(matched, summaries)
     }
 
+    context = build_context(bootstrap, fixtures, next_gw)
     # Build profiles
     profiles = []
     for query, player, match_tier in matched:
@@ -329,6 +332,8 @@ async def compare_players(
             {
                 "query": query,
                 "match_confidence": match_tier,
+                "experimental_projection": preview(player, context, detail=True),
+                "recent_history_projection": preview(player, context, histories[player["id"]], detail=True),
                 "name": player["web_name"],
                 "full_name": f"{player.get('first_name', '')} {player.get('second_name', '')}",
                 "id": player["id"],

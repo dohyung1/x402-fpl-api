@@ -619,7 +619,10 @@ async def is_hit_worth_it(
 
 @mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def chip_strategy(
-    team_id: int, free_hit_budget_m: float | None = None, free_transfers: int | None = None
+    team_id: int,
+    free_hit_budget_m: float | None = None,
+    free_transfers: int | None = None,
+    projection_model: str = "form",
 ) -> dict:
     """
     Recommend when to use each remaining FPL chip for maximum impact.
@@ -633,8 +636,11 @@ async def chip_strategy(
     Args:
         team_id: FPL team ID (the number in your FPL URL).
         free_transfers: Optional 0–5 free transfers. Defaults to published history. Compare two_week_routes totals when choosing between adjacent deadlines.
+        projection_model: "form" (default) or "components" for an experimental position-aware Free Hit comparison.
         free_hit_budget_m: Optional total available in millions INCLUDING bank. If omitted check budget_basis before claiming affordability.
     """
+    if projection_model not in ("form", "components"):
+        return _error("Choose form or components for projection_model.")
     if free_transfers is not None and (type(free_transfers) is not int or not 0 <= free_transfers <= 5):
         return _error("Provide 0 to 5 free transfers.")
     if free_hit_budget_m is not None and (
@@ -647,7 +653,10 @@ async def chip_strategy(
         from app.algorithms.chips import get_chip_strategy
 
         return await get_chip_strategy(
-            team_id=team_id, free_hit_budget_m=free_hit_budget_m, free_transfers=free_transfers
+            team_id=team_id,
+            free_hit_budget_m=free_hit_budget_m,
+            free_transfers=free_transfers,
+            projection_model=projection_model,
         )
     except Exception:
         logger.exception("chip_strategy failed")

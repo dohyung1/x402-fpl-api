@@ -18,7 +18,9 @@ from decimal import Decimal
 
 from app.algorithms import POSITION_MAP, selectable
 from app.algorithms.captain import _build_fixture_map, _score_player
+from app.algorithms.forecast import preview
 from app.algorithms.news import format_news_for_reasoning, has_negative_news, news_penalty_score
+from app.algorithms.projections import build_context
 from app.fpl_client import (
     get_bootstrap,
     get_current_gameweek,
@@ -198,6 +200,7 @@ async def get_transfer_suggestions(
         if future_gw <= 38:
             future_fixture_maps.append(_build_fixture_map(fixtures, future_gw, teams_by_id=teams))
 
+    context = build_context(bootstrap, fixtures, next_gw)
     # Current squad
     squad = []
     for pick in picks_data.get("picks", []):
@@ -295,10 +298,13 @@ async def get_transfer_suggestions(
 
         replacements.sort(key=lambda x: x["value_score"], reverse=True)
 
+        for option in replacements[:5]:
+            option["experimental_projection"] = preview(players_by_id[option["id"]], context)
         suggestions.append(
             {
                 "transfer_out": {
                     "id": sell["id"],
+                    "experimental_projection": preview(players_by_id[sell["id"]], context),
                     "name": sell["name"],
                     "team": sell["team"],
                     "position": sell["position"],

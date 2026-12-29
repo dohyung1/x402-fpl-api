@@ -87,6 +87,8 @@ Replace TEAM_ID and LEAGUE_ID with this season’s IDs.
 
 ## How to read the results
 
+Try “Compare my Free Hit options using projection_model set to components.” The default remains form. The experimental model estimates minutes and points by scoring category. Compare routes within the same model. Captain rankings use a separate score, and the risk index is a heuristic, not a probability. Player comparisons also show a separate forecast using recent match history.
+
 Public picks reflect the last published deadline. Pending transfers, current chip activations and exact selling prices may be private. An upper-bound budget can overstate what you can spend. Verify funds in FPL before committing.
 
 League exposure covers up to 50 managers on the first standings page. A player owned by everyone and captained by half has 150% effective ownership if the rest start them normally. The personal swing compares your multiplier with the other sampled managers’ average. Unpublished and invalid squads are excluded. Live substitutions can change these figures.

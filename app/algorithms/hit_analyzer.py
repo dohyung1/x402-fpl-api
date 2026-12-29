@@ -11,6 +11,7 @@ If the projected gain exceeds 4 points, the hit is worth it.
 import asyncio
 
 from app.algorithms import INJURY_STATUSES, POSITION_MAP
+from app.algorithms.forecast import hit_preview
 from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek
 
 # Multipliers for expected-points projection per fixture
@@ -218,6 +219,7 @@ async def analyze_hit(
     return {
         "gameweek": next_gw,
         "gameweeks_projected": gameweeks_ahead,
+        "experimental_projection": hit_preview(bootstrap, fixtures, next_gw, gameweeks_ahead, player_out, player_in),
         "player_out": _build_player_summary(
             player_out,
             out_team,
