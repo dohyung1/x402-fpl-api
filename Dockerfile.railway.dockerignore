@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!uv.lock
+!app/
+!app/**/*.py
+!app/*.py
+!railway_server.py
+!mcp_server.py
