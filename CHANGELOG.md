@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.25.0] - 2026-12-29
+
+- Compare two Free Hit timings with available transfers and estimated resale proceeds. Add defensive_analysis with completed-match samples and venue splits.
+
 ## [0.24.0] - 2026-12-28
 
 - Compare Free Hit drafts against the strongest legal XI from the last permanent squad, including captaincy, resale estimates and a total budget override.

@@ -35,9 +35,9 @@ Quit (**Cmd+Q** on macOS) and reopen. Look for `fpl` under the MCP servers icon 
 
 ### Step 4 — Ask Claude anything about FPL
 
-> "Analyze my FPL team **5456980** — who should I captain, who should I transfer in, and when should I use my chips?"
+> "Analyze my FPL team **YOUR_TEAM_ID** — who should I captain, who should I transfer in, and when should I use my chips?"
 
-That's it. Bank balance, free transfers, and chips are all auto-detected from your team ID.
+That's it. The server uses your last published squad. It estimates free transfers from public history and cannot see changes made since the deadline.
 
 ### Where's my team ID?
 
@@ -67,6 +67,7 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `league_exposure` | See who gains on each player point using published captain and bench multipliers |
 | `fpl_dashboard` | View your XI and bench, then preview a single transfer in compatible MCP Apps clients |
 | `differential_finder` | Hidden gems outperforming their ownership |
+| `defensive_analysis` | Compare club clean sheets, goals conceded, home and away splits and upcoming opponents’ last five results |
 | `fixture_outlook` | Teams ranked by upcoming fixture difficulty |
 | `price_predictions` | Indicators of potential price changes |
 | `live_points` | Live score, projected bonus, auto-sub scenarios |
@@ -202,7 +203,7 @@ notepad %APPDATA%\Claude\claude_desktop_config.json
 <details>
 <summary><strong>Invalid team_id errors</strong></summary>
 
-Use your FPL team ID (a number like `5456980`), not your username. Find it at [fantasy.premierleague.com](https://fantasy.premierleague.com) → **Points** → check the URL.
+Use your FPL team ID (a number like `123456`), not your username. Find it at [fantasy.premierleague.com](https://fantasy.premierleague.com) → **Points** → check the URL.
 
 </details>
 

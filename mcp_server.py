@@ -177,6 +177,25 @@ async def fixture_outlook(
 
 
 @mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
+async def defensive_analysis(gameweek: int | None = None) -> dict:
+    """Compare club defences for an FPL gameweek, defaulting to the next deadline.
+
+    Return goals conceded, clean sheets, venue splits, recent results and opponent
+    scoring with sample sizes. Historical clean-sheet rates are not forecasts.
+    Show every opponent for doubles and exclude blanks from recommendations.
+    """
+    if err := _validate_gameweek(gameweek):
+        return _error(err)
+    try:
+        from app.algorithms.defence import get_defensive_analysis
+
+        return await get_defensive_analysis(gameweek)
+    except Exception:
+        logger.exception("Defensive analysis failed")
+        return _error("Could not verify the fixture history for defensive analysis.")
+
+
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def price_predictions() -> dict:
     """
     Predict which FPL players are likely to rise or fall in price tonight.
