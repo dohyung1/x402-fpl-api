@@ -79,7 +79,9 @@ jobs:
         run: |
           report="$RUNNER_TEMP/projections.json"
           uv run python scripts/evaluate_projections.py --refresh > "$report"
-          jq -r '"Scored \(.coverage.weeks_scored) of \(.coverage.snapshots) snapshots. Player-weeks = \(.model.n). Mean absolute error = \(.model.mae // "pending")."' "$report" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"Replay with current model: scored \(.coverage.weeks_scored) of \(.coverage.snapshots) snapshots. Player-weeks = \(.model.n). Mean absolute error = \(.model.mae // "pending")."' "$report" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"Pre-deadline forecasts: \(.frozen.weeks_scored) scored weeks, MAE \(.frozen.model.mae // "pending").",
+            (.frozen.vs_baselines | to_entries[] | "Mean weekly MAE improvement vs \(.key): \(.value.mean_mae_improvement // "pending") across \(.value.weeks) matched weeks.")' "$report" >> "$GITHUB_STEP_SUMMARY"
           cmp -s "$report" data/backtests/projections.json || cp "$report" data/backtests/projections.json
 
       - name: Check for new or refreshed data

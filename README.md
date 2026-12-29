@@ -7,7 +7,7 @@
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io)
 [![Downloads](https://img.shields.io/pypi/dw/fpl-intelligence)](https://pypistats.org/packages/fpl-intelligence)
 
-Compare FPL captain choices, transfers and chip timing with published gameweek data. Use the MCP server locally in Claude Desktop or another compatible client.
+Compare Fantasy Premier League captain picks, transfers and chip timing using your squad, upcoming fixtures and mini-league rivals. Use the MCP server locally in Claude Desktop or another compatible client.
 
 <!-- mcp-name: io.github.dohyung1/fpl-intelligence -->
 
@@ -105,7 +105,19 @@ Title simulations are experimental. They use historical scores, the published sq
 
 Run `uv run python scripts/evaluate_projections.py --refresh` to fetch checked results for saved pre-deadline snapshots. Omit the flag for offline scoring. The gameweek workflow saves the same report to its history artifact. Compare mean absolute error and signed bias against each baseline on matching player-weeks, including non-appearances. Empty metrics mean results are pending or unavailable.
 
+The `frozen` section scores the component forecasts saved before each deadline and shows the package version for each week. Compare those forecasts with points per game and FPL's `ep_next`. A positive error reduction means the model made smaller errors. Older snapshots without forecasts only contribute to the replay using today's model.
+
 ## Optional local features
+
+### Check your own MCP usage
+
+Usage tracking is off by default. Set `FPL_USAGE_STATS=1` in the server process or add `"env": {"FPL_USAGE_STATS": "1"}` to your existing FPL server entry and restart the client. Keep any other environment variables in that entry.
+
+Run `fpl-intelligence --usage` for a 28-day report, including the last two seven-day windows. Run `fpl-intelligence --clear-usage` to clear the counters. Remove the setting and restart to stop recording.
+
+Only UTC dates, tool names and call and success counts are stored in `~/.fpl-intelligence/usage.sqlite3`. The next recorded call removes days outside the window. No arguments, team IDs or responses are recorded. Nothing is sent to the maintainers. Repeat activity counts calls on this installation and cannot identify returning users.
+
+### Other options
 
 - Run `fpl-intelligence --http` to serve Streamable HTTP at `http://127.0.0.1:8000/mcp` on your computer. The default transport remains stdio.
 - Run `fpl-intelligence --briefing TEAM_ID` from your local scheduler hourly. It saves one private JSON file under `~/.fpl-intelligence/briefings/` during the 24 hours before each deadline. It does nothing outside that window. No scheduler is installed automatically.

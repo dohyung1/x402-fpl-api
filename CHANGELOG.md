@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.30.0] - 2026-12-29
+
+- Reconcile projected and awarded bonus per fixture, including double gameweeks. Validate live and scout squads before returning a lineup.
+- Check player identity, club, squad slots and scheduling in the accuracy audit. Use the fixture list for scout blank warnings.
+- Save versioned pre-deadline component forecasts and score them separately from replays on checked results.
+- Add optional local MCP usage counts with `--usage` and `--clear-usage`. Tracking is off by default.
+- Separate PyPI download windows from GitHub traffic in the maintainer stats report.
+
 ## [0.29.1] - 2026-12-29
 
 - Protect Claude Desktop settings during setup. Preserve other integrations and reject malformed, linked or concurrently edited files. Clarify installation commands.
