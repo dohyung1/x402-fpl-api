@@ -30,50 +30,55 @@ def _index(rows: list) -> dict[int, dict]:
     return result
 
 
+def validate_snapshot(data: dict, season: str, gw: int, deadline: datetime) -> None:
+    """Require consistent pre-deadline inputs before replaying any algorithm."""
+    event = _index(data["events"])[gw]
+    if (
+        data["season"] != season
+        or type(data["gameweek"]) is not int
+        or data["gameweek"] != gw
+        or data["backfill"] is not False
+        or _timestamp(data["deadline_time"]) != deadline
+        or _timestamp(event["deadline_time"]) != deadline
+        or event.get("finished")
+        or _timestamp(data["captured_at"]) >= deadline
+    ):
+        raise ValueError("invalid snapshot provenance")
+    teams = _index(data["teams"])
+    for player in _index(data["elements"]).values():
+        if (
+            player["team"] not in teams
+            or not isinstance(player["web_name"], str)
+            or not player["web_name"]
+            or type(player["element_type"]) is not int
+            or not isinstance(player["status"], str)
+        ):
+            raise ValueError("invalid player")
+        for key in ("form", "points_per_game", "selected_by_percent"):
+            if not math.isfinite(float(player[key])):
+                raise ValueError(f"invalid {key}")
+        for key in ("minutes", "bonus", "starts", "dreamteam_count"):
+            if type(player.get(key, 0)) is not int:
+                raise ValueError(f"invalid {key}")
+    fixtures = data["fixtures"]
+    if not isinstance(fixtures, list) or not any(f["event"] == gw for f in fixtures):
+        raise ValueError("missing gameweek fixtures")
+    for fixture in fixtures:
+        if fixture["event"] != gw:
+            continue
+        if fixture.get("started") or fixture.get("finished"):
+            raise ValueError("fixture already started")
+        for side in ("team_h", "team_a"):
+            if fixture[side] not in teams or not 1 <= fixture[side + "_difficulty"] <= 5:
+                raise ValueError("invalid fixture")
+
+
 def load_snapshot(season: str, gw: int, deadline: datetime) -> dict | None:
     """Use the official deadline to select and independently verify the snapshot."""
     path = SNAPSHOT_DIR / season / f"gw_{gw:02d}.json"
     try:
         data = json.loads(path.read_text())
-        event = _index(data["events"])[gw]
-        if (
-            data["season"] != season
-            or type(data["gameweek"]) is not int
-            or data["gameweek"] != gw
-            or data["backfill"] is not False
-            or _timestamp(data["deadline_time"]) != deadline
-            or _timestamp(event["deadline_time"]) != deadline
-            or event.get("finished")
-            or _timestamp(data["captured_at"]) >= deadline
-        ):
-            raise ValueError("invalid snapshot provenance")
-        teams = _index(data["teams"])
-        for player in _index(data["elements"]).values():
-            if (
-                player["team"] not in teams
-                or not isinstance(player["web_name"], str)
-                or not player["web_name"]
-                or type(player["element_type"]) is not int
-                or not isinstance(player["status"], str)
-            ):
-                raise ValueError("invalid player")
-            for key in ("form", "points_per_game", "selected_by_percent"):
-                if not math.isfinite(float(player[key])):
-                    raise ValueError(f"invalid {key}")
-            for key in ("minutes", "bonus", "starts", "dreamteam_count"):
-                if type(player.get(key, 0)) is not int:
-                    raise ValueError(f"invalid {key}")
-        fixtures = data["fixtures"]
-        if not isinstance(fixtures, list) or not any(f["event"] == gw for f in fixtures):
-            raise ValueError("missing gameweek fixtures")
-        for fixture in fixtures:
-            if fixture["event"] != gw:
-                continue
-            if fixture.get("started") or fixture.get("finished"):
-                raise ValueError("fixture already started")
-            for side in ("team_h", "team_a"):
-                if fixture[side] not in teams or not 1 <= fixture[side + "_difficulty"] <= 5:
-                    raise ValueError("invalid fixture")
+        validate_snapshot(data, season, gw, deadline)
         return data
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         logger.warning("Skipping GW%d snapshot %s: %s", gw, path, exc)

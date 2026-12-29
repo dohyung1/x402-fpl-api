@@ -13,6 +13,7 @@ Runs against the live FPL API. Not a predictive backtest — this checks
 structural correctness and data truthfulness.
 
 Usage:
+    python scripts/accuracy_audit.py --snapshot data/snapshots/2026/gw_18.json  # offline
     python scripts/accuracy_audit.py                     # run all checks
     python scripts/accuracy_audit.py --team-id 5293026   # specific team
     python scripts/accuracy_audit.py --tool captain       # single tool
@@ -696,7 +697,7 @@ def append_csv(summary: dict, gameweek: int):
 # ---------------------------------------------------------------------------
 
 
-async def run_audit(team_id: int, tool_filter: str | None = None) -> list[AuditCheck]:
+async def run_audit(team_id: int | None, tool_filter: str | None = None) -> list[AuditCheck]:
     bootstrap, fixtures = await asyncio.gather(get_bootstrap(), get_fixtures())
     if (
         not isinstance(bootstrap, dict)
@@ -743,6 +744,10 @@ async def run_audit(team_id: int, tool_filter: str | None = None) -> list[AuditC
         "chips": lambda: audit_chips(bootstrap, fixtures, players_by_id, teams_by_id, blanking_teams, next_gw, team_id),
     }
 
+    if team_id is None:
+        # Only these algorithms use the two feeds present in a deadline snapshot.
+        audit_tasks = {name: audit_tasks[name] for name in ("captain", "differentials", "fixtures", "prices")}
+
     # Filter if requested
     if tool_filter:
         if tool_filter not in audit_tasks:
@@ -773,14 +778,59 @@ async def run_audit(team_id: int, tool_filter: str | None = None) -> list[AuditC
     return all_checks
 
 
+async def audit_snapshot(path: Path, tool: str | None = None) -> tuple[int, list[AuditCheck]]:
+    """Replay tool integrity checks offline. Never fill missing data from live endpoints."""
+    from app import fpl_client, replay
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    gw = data["gameweek"]
+    events = data["events"]
+    season = str(min(replay._timestamp(e["deadline_time"]) for e in events).year)
+    replay.validate_snapshot(data, season, gw, replay._timestamp(data["deadline_time"]))
+    if [e["id"] for e in events if e.get("is_next")] != [gw]:
+        raise ValueError("Snapshot must contain exactly one matching next gameweek")
+    if any(e.get("data_checked") for e in events if e["id"] == gw) or any(
+        f.get("team_h_score") is not None or f.get("team_a_score") is not None
+        for f in data["fixtures"]
+        if f.get("event") == gw
+    ):
+        raise ValueError("Snapshot already contains results")
+
+    feeds = {
+        "/bootstrap-static/": {k: data[k] for k in ("events", "teams", "elements")},
+        "/fixtures/": data["fixtures"],
+    }
+
+    async def fetch(path, ttl=None):
+        if path not in feeds:
+            raise ValueError("Feed unavailable offline")
+        return feeds[path]
+
+    with fpl_client.use_provider(fetch, as_of=replay._timestamp(data["captured_at"])):
+        return gw, await run_audit(None, tool)
+
+
 def main():
     parser = argparse.ArgumentParser(description="FPL Intelligence accuracy audit")
-    parser.add_argument("--team-id", type=int, default=DEFAULT_TEAM_ID, help="FPL team ID for team-dependent tools")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--team-id", type=int, help="FPL team ID for team-dependent tools")
+    source.add_argument("--snapshot", type=Path, help="Offline checks only. Never writes to live audit history.")
     parser.add_argument("--tool", type=str, default=None, help="Run checks for a single tool only")
     parser.add_argument("--json-only", action="store_true", help="Suppress stdout, just write JSON")
     args = parser.parse_args()
 
-    checks = asyncio.run(run_audit(team_id=args.team_id, tool_filter=args.tool))
+    if args.snapshot:
+        if args.json_only:
+            parser.error("--snapshot prints a separate report and cannot be combined with --json-only")
+        try:
+            gw, checks = asyncio.run(audit_snapshot(args.snapshot, args.tool))
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            parser.error(f"Cannot audit snapshot: {exc}")
+        print("Offline snapshot replay. Excludes manager data and player histories.")
+        summary = print_report(checks, gw)
+        sys.exit(1 if summary["errors"] else 0)
+    team_id = DEFAULT_TEAM_ID if args.team_id is None else args.team_id
+    checks = asyncio.run(run_audit(team_id=team_id, tool_filter=args.tool))
 
     bootstrap = asyncio.run(get_bootstrap())
     gw = get_next_gameweek(bootstrap) if isinstance(bootstrap, dict) and bootstrap.get("events") else 0

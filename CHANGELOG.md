@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.1] - 2026-12-29
+
+- Run the accuracy audit against a saved deadline snapshot. Isolate its data and deadline clock from the live client and reject incomplete or late snapshots.
+
 ## [0.31.0] - 2026-12-29
 
 - Ask `decision_report` for a short English or Korean recap. It returns only the draft, with separate coverage counts for captaincy, transfers and bench points.

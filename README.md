@@ -115,6 +115,10 @@ Run `uv run python scripts/evaluate_projections.py --refresh` to fetch checked r
 
 The `frozen` section scores the component forecasts saved before each deadline and shows the package version for each week. Compare those forecasts with points per game and FPL's `ep_next`. A positive error reduction means the model made smaller errors. Older snapshots without forecasts only contribute to the replay using today's model.
 
+### Reproduce a tool result offline
+
+From a source checkout, run `uv run python scripts/accuracy_audit.py --snapshot data/snapshots/2026/gw_18.json` with the path to your saved pre-deadline snapshot. This checks captain picks, differentials, fixture outlook and price predictions against the same player and fixture data. It skips tools that need manager records or player histories, makes no live requests and leaves live audit reports unchanged. The checks detect inconsistent output. They do not measure future returns.
+
 ## Optional local features
 
 ### Check your own MCP usage
