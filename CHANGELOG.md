@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.0] - 2026-12-29
+
+- Review checked gameweeks with decision_report, keeping captain multipliers separate from extra points. Preview two alternative transfers side by side in the dashboard.
+
 ## [0.28.0] - 2026-12-29
 
 - Compare next-week captain scenarios against a single rival on published lineups. Separate weekly wins from closing the standings gap. Frequencies are illustrative and uncalibrated.

@@ -118,3 +118,86 @@ async def test_bad_id_and_upstream_failure(server):
     get_hub.side_effect = RuntimeError("private")
     result = await mcp.call_tool("fpl_dashboard", {"team_id": 42})
     assert result.is_error and "private" not in result.content[0].text
+
+
+@pytest.fixture
+def legal_hub(hub):
+    positions = ["GKP"] + ["DEF"] * 4 + ["MID"] * 4 + ["FWD"] * 2 + ["MID", "GKP", "DEF", "FWD"]
+    for p in hub["squad"]:
+        slot = p["slot"]
+        p.update(position=positions[slot - 1], team=f"T{slot % 5}", points_per_game=4.1)
+    return hub
+
+
+async def test_independent_previews(server, legal_hub):
+    suggestion = legal_hub["transfer_suggestions"][0]
+    suggestion["selling_price_m"] = 5.0
+    suggestion["transfer_in_options"][0].update(form=5.5, ppg=4.3)
+    result = await server[0].call_tool("fpl_dashboard", {"team_id": 42})
+    data = result.structured_content
+    assert data["formation"] == "4-4-2"
+    assert data["bank"] == 0.5
+    assert data["bench"][0]["element_id"] == 12
+    assert data["bench"][0]["ppg"] == 4.1
+    first, second = data["scenarios"]
+    assert first["incoming"]["form"] == 5.5 and first["incoming"]["ppg"] == 4.3
+    assert all(m["preview_available"] and not m["bank_is_upper_bound"] for m in (first, second))
+    assert [m["estimated_bank"] for m in (first, second)] == [0.1, 0.6]
+    assert "4-4-2" in result.content[0].text and "<img" not in result.content[0].text
+
+
+@pytest.mark.parametrize("slots", [(1, 12), (2, 12), (10, 12)])
+async def test_formation_checks(server, legal_hub, slots):
+    rows = {p["slot"]: p for p in legal_hub["squad"]}
+    a, b = (rows[i] for i in slots)
+    a["position"], b["position"] = b["position"], a["position"]
+    legal_hub["transfer_suggestions"][0]["transfer_out"]["id"] = 6
+    result = await server[0].call_tool("fpl_dashboard", {"team_id": 42})
+    data = result.structured_content
+    assert data["formation"] == {1: None, 2: "3-5-2", 10: "4-5-1"}[slots[0]]
+    assert data["scenarios"][0]["preview_available"] is (slots[0] != 1)
+
+
+@pytest.mark.parametrize("position", ["?", "GKP", "DEF"])
+async def test_invalid_squad_distribution_preserves_read_only_view(server, legal_hub, position):
+    legal_hub["squad"][0]["position"] = position
+    result = await server[0].call_tool("fpl_dashboard", {"team_id": 42})
+    assert result.structured_content["formation"] is None
+    assert not any(m["preview_available"] for m in result.structured_content["scenarios"])
+    assert "Price estimates only" in result.content[0].text
+
+
+async def test_projection_limits_and_sale_basis(server, legal_hub):
+    suggestion = legal_hub["transfer_suggestions"][0]
+    option = suggestion["transfer_in_options"][0]
+    suggestion["transfer_in_options"] = [
+        dict(option, team="T1"),
+        dict(option, cost=5.7),
+        dict(option, team="T2", cost=5.6),
+    ]
+    result = await server[0].call_tool("fpl_dashboard", {"team_id": 42})
+    (move,) = result.structured_content["scenarios"]
+    assert move["estimated_bank"] == 0 and move["bank_is_upper_bound"]
+    assert move["selling_price"] == 5.1
+    suggestion["selling_price_m"] = 5.2
+    result = await server[0].call_tool("fpl_dashboard", {"team_id": 42})
+    assert result.structured_content["scenarios"] == []
+
+
+async def test_accessible_static_comparison(server):
+    async with Client(server[0]) as client:
+        (resource,) = (await client.list_resources()).resources
+        (view,) = (await client.read_resource(resource.uri)).contents
+    for token in (
+        '"Plan A"',
+        '"Plan B"',
+        'element("button"',
+        'element("label"',
+        'element("select"',
+        ":focus-visible",
+        '"aria-live", "polite"',
+        'version:"0.29.0"',
+    ):
+        assert token in view.text
+    for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch("):
+        assert unsafe not in view.text
