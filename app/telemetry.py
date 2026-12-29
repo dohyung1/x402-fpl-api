@@ -42,30 +42,36 @@ def enabled() -> bool:
         return False
 
 
-def set_enabled(on: bool) -> None:
-    """Persist an explicit CLI choice. Surface storage failures to the CLI."""
+def has_preference() -> bool:
+    """Both an existing opt-in and an empty opt-out database suppress setup prompts."""
+    return _path().exists()
+
+
+def set_enabled(on: bool, *, only_if_unset: bool = False) -> bool:
+    """Return False if another process saved a choice while setup was prompting."""
     if type(on) is not bool:
         raise TypeError("Expected a boolean consent setting")
     path = _path()
-    if on:
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        with closing(_connect(path, "rwc")) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS weekly (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    week TEXT, last_ack TEXT, retry_token TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    retry_after REAL NOT NULL DEFAULT 0
-                )
-            """)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with closing(_connect(path, "rwc")) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if only_if_unset and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'weekly'").fetchone():
+            return False
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS weekly (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                week TEXT, last_ack TEXT, retry_token TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_after REAL NOT NULL DEFAULT 0
+            )
+        """)
+        if on:
             db.execute("INSERT OR IGNORE INTO weekly (id) VALUES (1)")
-    elif path.is_file():
-        # Erase the entire consent row. Unlinking a live database would split
-        # SQLite's locks between processes using the old and new files.
-        with closing(_connect(path, "rw")) as db, db:
+        else:
+            # The empty table remembers a refusal without keeping any reporting state.
             db.execute("PRAGMA secure_delete = ON")
             db.execute("DELETE FROM weekly")
+    return True
 
 
 def _week(now: datetime) -> str:

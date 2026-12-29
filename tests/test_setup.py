@@ -1,8 +1,11 @@
 import json
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from app import telemetry
 from mcp_server import _setup_claude_desktop
 
 
@@ -60,3 +63,86 @@ def test_concurrent_edit_kept(settings, monkeypatch):
 def test_clean_install(settings):
     _setup_claude_desktop()
     assert json.loads(settings.read_text())["mcpServers"]["fpl"]["command"] == "/test/bin/fpl-intelligence"
+
+
+@pytest.fixture
+def terminal(settings, monkeypatch, capsys):
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    # pytest replaces its capture stream between fixture setup and the test.
+    monkeypatch.setattr(type(sys.stdout), "isatty", lambda self: True)
+    read = Mock(return_value="yes")
+    monkeypatch.setattr("builtins.input", read)
+    return read
+
+
+@pytest.mark.parametrize("reply,consent", [("y", True), (" YES ", True), ("n", False), ("", False), ("maybe", False)])
+def test_setup_asks_once_and_requires_explicit_yes(terminal, reply, consent, capsys):
+    terminal.return_value = reply
+    _setup_claude_desktop()
+    _setup_claude_desktop()
+    terminal.assert_called_once()
+    assert "[y/N]" in terminal.call_args.args[0]
+    assert telemetry.enabled() is consent
+    output = capsys.readouterr().out
+    assert "Cloudflare" in output and "13 weeks" in output and "--telemetry off" in output
+    assert ("reporting is on" if consent else "reporting is off") in output
+
+
+@pytest.mark.parametrize("choice", [True, False])
+def test_setup_preserves_explicit_choice(terminal, choice):
+    telemetry.set_enabled(choice)
+    _setup_claude_desktop()
+    terminal.assert_not_called()
+    assert telemetry.enabled() is choice
+
+
+@pytest.mark.parametrize("skip", ["stdin", "stdout", "DO_NOT_TRACK", "CI", "config"])
+def test_setup_skips_prompt_without_saving_a_choice(settings, terminal, monkeypatch, skip):
+    if skip in ("stdin", "stdout"):
+        monkeypatch.setattr(f"sys.{skip}.isatty", lambda: False)
+    elif skip == "config":
+        settings.write_text(json.dumps({"mcpServers": {"fpl": {"env": {"DO_NOT_TRACK": "1"}}}}))
+    else:
+        monkeypatch.setenv(skip, "1")
+    _setup_claude_desktop()
+    terminal.assert_not_called()
+    assert not telemetry.has_preference()
+    assert "fpl" in json.loads(settings.read_text())["mcpServers"]
+
+
+@pytest.mark.parametrize("failure", [EOFError, KeyboardInterrupt])
+def test_cancel_does_not_break_setup_or_opt_in(settings, terminal, failure):
+    terminal.side_effect = failure
+    _setup_claude_desktop()
+    terminal.assert_called_once()
+    assert not telemetry.has_preference()
+    assert "fpl" in json.loads(settings.read_text())["mcpServers"]
+
+
+def test_prompt_does_not_override_concurrent_opt_out(terminal):
+    def opt_out_elsewhere(prompt):
+        telemetry.set_enabled(False)
+        return "yes"
+
+    terminal.side_effect = opt_out_elsewhere
+    _setup_claude_desktop()
+    terminal.assert_called_once()
+    assert not telemetry.enabled()
+
+
+def test_setup_failure_never_prompts(settings, terminal):
+    settings.write_text("{")
+    with pytest.raises(SystemExit):
+        _setup_claude_desktop()
+    terminal.assert_not_called()
+
+
+def test_unwritable_consent_storage_keeps_setup(settings, terminal, monkeypatch, capsys):
+    monkeypatch.setattr(telemetry, "set_enabled", Mock(side_effect=OSError("HIDDEN_ERROR")))
+    _setup_claude_desktop()
+    assert not telemetry.enabled()
+    output = capsys.readouterr().out
+    assert "HIDDEN_ERROR" not in output and "Could not save" in output
+    assert "fpl" in json.loads(settings.read_text())["mcpServers"]

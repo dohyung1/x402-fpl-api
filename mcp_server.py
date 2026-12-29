@@ -1014,6 +1014,35 @@ def price_change_alert() -> str:
 register_dashboard(mcp, fpl_manager_hub)
 
 
+def _offer_weekly_reporting() -> None:
+    """Ask once after interactive setup. Never read input from an MCP transport."""
+    import sqlite3
+    import sys
+
+    if os.getenv("DO_NOT_TRACK") == "1" or os.getenv("CI"):
+        return
+    if not (sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    try:
+        if telemetry.has_preference():
+            return
+        print("\n  Help us measure how often people return to FPL Intelligence.")
+        print("  After a successful tool call, share the UTC week, whether last week's report arrived,")
+        print("  and a random weekly retry token. No prompts, tool names, FPL IDs or results.")
+        print("  Cloudflare processes your IP. We keep totals for 13 weeks. All features work either way.")
+        print("  You can stop anytime with fpl-intelligence --telemetry off.")
+        answer = input("  Share weekly usage stats? [y/N] ").strip().casefold()
+        consent = answer in {"y", "yes"}
+        if telemetry.set_enabled(consent, only_if_unset=True):
+            print("  Weekly reporting is on." if consent else "  Weekly reporting is off.")
+        else:
+            print("  Kept your existing reporting preference.")
+    except (EOFError, KeyboardInterrupt):
+        print("\n  Skipped weekly reporting.")
+    except (OSError, RuntimeError, sqlite3.Error):
+        print("  Could not save your reporting preference. Check with fpl-intelligence --telemetry status.")
+
+
 def _setup_claude_desktop() -> None:
     """Auto-configure Claude Desktop to use this MCP server."""
     import json
@@ -1088,9 +1117,11 @@ def _setup_claude_desktop() -> None:
         print("  Added 'fpl' server to Claude Desktop config.")
 
     print(f"\n  Config written to: {config_path}")
+    server_env = servers["fpl"].get("env", {})
+    if isinstance(server_env, dict) and str(server_env.get("DO_NOT_TRACK")) != "1":
+        _offer_weekly_reporting()
     print("\n  Next step: Restart Claude Desktop (Cmd+Q then reopen).")
     print("  You should see 'fpl' under the MCP servers icon (hammer icon).\n")
-    print("  Optional weekly reporting is off by default. Review with fpl-intelligence --telemetry status.")
 
 
 def main() -> None:

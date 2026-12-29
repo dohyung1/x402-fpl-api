@@ -31,6 +31,8 @@ Run this in Terminal from any folder. On Windows, use `py -m pip` in place of `p
 fpl-intelligence --setup
 ```
 
+Setup asks once about [optional weekly reporting](#optional-weekly-reporting). Press **Enter** to skip it or type **y** to participate. Both choices give you all features.
+
 ### Step 3 — Restart Claude Desktop
 
 Quit (**Cmd+Q** on macOS) and reopen. Look for `fpl` under the MCP servers icon (hammer icon).
@@ -121,7 +123,7 @@ From a source checkout, run `uv run python scripts/accuracy_audit.py --snapshot 
 
 ## Optional weekly reporting
 
-**Off by default.** Installing, upgrading, connecting a client and enabling local usage counts leave reporting off. All features work without it. To help us estimate how often installations come back each week, first review the setting with `fpl-intelligence --telemetry status`.
+**Off by default.** Installing, upgrading, connecting a client and enabling local usage counts leave reporting off. All features work without it. Interactive `--setup` asks once per home directory and only `y` or `yes` opts you in. An empty local reporting table remembers a refusal. Setup skips the question in CI, with redirected input or output, or with `DO_NOT_TRACK=1`. Review your choice with `fpl-intelligence --telemetry status`.
 
 - To participate, run `fpl-intelligence --telemetry on` and restart your MCP client.
 - To stop and clear the local reporting state, run `fpl-intelligence --telemetry off`. A report already in flight may finish. Existing aggregate counts remain.

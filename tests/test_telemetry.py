@@ -53,7 +53,6 @@ async def test_default_off_independent_of_local_usage(home, monkeypatch, request
     monkeypatch.setenv("FPL_USAGE_STATS", "1")
     monkeypatch.setenv("FPL_TELEMETRY", "1")
     assert telemetry.enabled() is False
-    telemetry.set_enabled(False)
     assert await telemetry.report_success() is None
     assert not home.exists()
     assert not requests
