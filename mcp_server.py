@@ -30,9 +30,31 @@ from typing import Literal
 
 from mcp.server import MCPServer, MethodMiddleware
 
+from app import telemetry
 from app.dashboard import PUBLIC_FPL_READ, register_dashboard
 
 logger = logging.getLogger("fpl-intelligence")
+
+
+def _successful(result) -> bool:
+    payload = getattr(result, "structured_content", None)
+    if not isinstance(payload, dict):
+        payload = {}
+    return not (getattr(result, "is_error", False) or payload.get("isError") or payload.get("error"))
+
+
+class WeeklyReport(MethodMiddleware):
+    """Report a successful external call without passing the name, arguments or result."""
+
+    async def on_call_tool(self, ctx, params, call_next):
+        result = await call_next(ctx, params)
+        if _successful(result):
+            try:
+                await telemetry.report_success()
+            except Exception:
+                # Do not log errors or let reporting interfere with MCP responses.
+                pass
+        return result
 
 
 class LocalUsage(MethodMiddleware):
@@ -44,8 +66,7 @@ class LocalUsage(MethodMiddleware):
         success = False
         try:
             result = await call_next(ctx, params)
-            payload = getattr(result, "structured_content", None) or {}
-            success = not (getattr(result, "is_error", False) or payload.get("isError") or payload.get("error"))
+            success = _successful(result)
             return result
         finally:
             try:
@@ -55,9 +76,18 @@ class LocalUsage(MethodMiddleware):
                 logger.debug("Local usage counters unavailable")
 
 
+def _middleware():
+    handlers = []
+    if os.getenv("FPL_USAGE_STATS") == "1":
+        handlers.append(LocalUsage())
+    if telemetry.enabled():
+        handlers.append(WeeklyReport())
+    return handlers
+
+
 mcp = MCPServer(
     "FPL Intelligence",
-    middleware=[LocalUsage()] if os.getenv("FPL_USAGE_STATS") == "1" else [],
+    middleware=_middleware(),
     instructions=(
         "You are an expert Fantasy Premier League analyst. "
         "Use these tools to answer FPL questions with data-backed recommendations. "
@@ -1060,12 +1090,18 @@ def _setup_claude_desktop() -> None:
     print(f"\n  Config written to: {config_path}")
     print("\n  Next step: Restart Claude Desktop (Cmd+Q then reopen).")
     print("  You should see 'fpl' under the MCP servers icon (hammer icon).\n")
+    print("  Optional weekly reporting is off by default. Review with fpl-intelligence --telemetry status.")
 
 
 def main() -> None:
     """Run over stdio by default, or serve Streamable HTTP on loopback."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--telemetry",
+        choices=("status", "on", "off"),
+        help="Optional weekly participation report to Cloudflare (off by default). See --telemetry status before opting in.",
+    )
     mode.add_argument("--usage", action="store_true", help="Print local usage counts as JSON")
     mode.add_argument("--clear-usage", action="store_true", help="Clear local usage counts")
     mode.add_argument("--setup", action="store_true", help="Configure Claude Desktop")
@@ -1078,7 +1114,35 @@ def main() -> None:
     if args.port is not None and (not args.http or not 1 <= args.port <= 65535):
         parser.error("--port requires --http and a port between 1 and 65535")
 
-    if args.usage or args.clear_usage:
+    if args.telemetry:
+        import sqlite3
+
+        if args.telemetry != "status":
+            try:
+                telemetry.set_enabled(args.telemetry == "on")
+            except (OSError, sqlite3.Error, RuntimeError):
+                parser.exit(1, "Could not change reporting preferences. Check your local storage permissions.\n")
+        print("Weekly reporting is " + ("on." if telemetry.enabled() else "off."))
+        if os.getenv("DO_NOT_TRACK") == "1":
+            print("DO_NOT_TRACK=1 overrides any saved preference while set.")
+        if args.telemetry != "off":
+            print(
+                "After a successful MCP call, report the UTC week, previous-week participation and a random weekly retry token."
+            )
+            print(
+                "Cloudflare handles connection metadata including IP. No tool names, arguments, team IDs or responses are sent."
+            )
+            print(
+                "Weekly totals are retained for 13 weeks. Retry digests expire after the week. Infrastructure backups may persist longer."
+            )
+            print("Endpoint: " + telemetry.ENDPOINT)
+        if args.telemetry == "on":
+            print(
+                "Restart your MCP client to apply. Stop and clear local reporting state with fpl-intelligence --telemetry off."
+            )
+        elif args.telemetry == "off":
+            print("Local reporting state cleared. Previously aggregated counts remain.")
+    elif args.usage or args.clear_usage:
         import json
         import sqlite3
 

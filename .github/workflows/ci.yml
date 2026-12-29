@@ -48,6 +48,16 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
+  telemetry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check collector, storage and dashboard with synthetic data
+        run: node --test telemetry/*.test.mjs
+
   wheel-smoke:
     runs-on: ubuntu-latest
     steps:
@@ -60,6 +70,8 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/clean"
           uv pip install --python "$RUNNER_TEMP/clean/bin/python" dist/*.whl
           cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/smoke-home"
+          mkdir -p "$HOME"
           clean/bin/python -I - <<'PY'
           import asyncio
           from pathlib import Path
@@ -75,8 +87,6 @@ jobs:
 
           asyncio.run(smoke())
           PY
-          export HOME="$RUNNER_TEMP/smoke-home"
-          mkdir -p "$HOME"
           clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 0'
           FPL_USAGE_STATS=1 clean/bin/python -I - <<'PY'
           import asyncio
@@ -97,3 +107,7 @@ jobs:
           clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 1 and .successful_calls == 0'
           clean/bin/fpl-intelligence --clear-usage
           clean/bin/fpl-intelligence --usage | jq -e '.total_calls == 0'
+          clean/bin/fpl-intelligence --telemetry status | grep -F 'reporting is off'
+          clean/bin/fpl-intelligence --telemetry on | grep -F 'reporting is on'
+          DO_NOT_TRACK=1 clean/bin/fpl-intelligence --telemetry status | grep -F 'reporting is off'
+          clean/bin/fpl-intelligence --telemetry off | grep -F 'reporting is off'

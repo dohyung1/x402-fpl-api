@@ -25,3 +25,9 @@ data/
 docs/
 CLAUDE.md
 .claude/
+
+# Cloudflare development and account-specific deployment configuration
+.wrangler/
+.dev.vars*
+telemetry/wrangler.json
+telemetry/node_modules/
