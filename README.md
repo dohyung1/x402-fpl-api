@@ -71,6 +71,7 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `fixture_outlook` | Teams ranked by upcoming fixture difficulty |
 | `price_predictions` | Indicators of potential price changes |
 | `live_points` | Live score, projected bonus, auto-sub scenarios |
+| `rival_battle` | Test captain choices against one rival using fixed published lineups and 10,000 illustrative simulations |
 | `rival_tracker` | Spy on mini-league rivals — differentials, weaknesses, predicted moves |
 | `league_analyzer` | Experimental title simulations with coverage and uncertainty notes |
 | `squad_scout` | Deep scout using FPL's hidden data — ep_next, set pieces, suspension risks |
@@ -83,6 +84,7 @@ Replace TEAM_ID and LEAGUE_ID with this season’s IDs.
 - “Everyone in LEAGUE_ID owns my captain. For TEAM_ID, whose goals actually help me catch up?”
 - “Open fpl_dashboard for TEAM_ID. Show me one transfer I can still afford after a £0.1m price rise. Flag any uncertain selling price.”
 - “Compare my two best captain options for TEAM_ID. Give me one reason to go against the favourite.”
+- “Use rival_battle for TEAM_ID in league LEAGUE_ID. How often do I win the week versus finish ahead of my closest rival? Explain what could change.” The model uses the first standings page and holds transfers and chips fixed. These scenarios are uncalibrated.
 - “Run league_analyzer for LEAGUE_ID. How much of the league did you cover, and which assumptions matter most?”
 
 ## How to read the results

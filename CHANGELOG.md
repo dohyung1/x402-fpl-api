@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.28.0] - 2026-12-29
+
+- Compare next-week captain scenarios against a single rival on published lineups. Separate weekly wins from closing the standings gap. Frequencies are illustrative and uncalibrated.
+
 ## [0.27.0] - 2026-12-29
 
 - Evaluate pre-deadline forecasts against checked results and paired baselines. Reject duplicate IDs and invalid Free Hit lineups.

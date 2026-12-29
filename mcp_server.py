@@ -664,6 +664,26 @@ async def chip_strategy(
 
 
 @mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
+async def rival_battle(league_id: int, team_id: int, rival_id: int | None = None) -> dict:
+    """Compare next-week captain scenarios against one classic league rival.
+    Defaults to the closest points gap on the first standings page. The last published
+    XIs are frozen. Present simulated frequencies as illustrative, never as title odds.
+    """
+    if err := _validate_league_id(league_id) or _validate_team_id(team_id):
+        return _error(err)
+    if rival_id is not None and (err := _validate_team_id(rival_id)):
+        return _error(err)
+    try:
+        from app.algorithms.battle import simulate_battle
+
+        result = await simulate_battle(league_id, team_id, rival_id)
+        return _error(result["error"]) if "error" in result else result
+    except Exception:
+        logger.exception("rival_battle failed")
+        return _error("Could not simulate this matchup.")
+
+
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def rival_tracker(league_id: int, team_id: int) -> dict:
     """
     Analyze your mini-league rivals and get strategies to beat them.
