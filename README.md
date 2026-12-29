@@ -119,6 +119,20 @@ The `frozen` section scores the component forecasts saved before each deadline a
 
 From a source checkout, run `uv run python scripts/accuracy_audit.py --snapshot data/snapshots/2026/gw_18.json` with the path to your saved pre-deadline snapshot. This checks captain picks, differentials, fixture outlook and price predictions against the same player and fixture data. It skips tools that need manager records or player histories, makes no live requests and leaves live audit reports unchanged. The checks detect inconsistent output. They do not measure future returns.
 
+## Optional weekly reporting
+
+**Off by default.** Installing, upgrading, connecting a client and enabling local usage counts leave reporting off. All features work without it. To help us estimate how often installations come back each week, first review the setting with `fpl-intelligence --telemetry status`.
+
+- To participate, run `fpl-intelligence --telemetry on` and restart your MCP client.
+- To stop and clear the local reporting state, run `fpl-intelligence --telemetry off`. A report already in flight may finish. Existing aggregate counts remain.
+- Setting `DO_NOT_TRACK=1` in the MCP process suppresses reporting while set. The preference is shared by processes using the same home directory. Avoid opting in on shared servers.
+
+After a successful MCP tool call, an opted-in installation sends a weekly report to `https://fpl-weekly.dohyung1.workers.dev/v1/weekly`. The three fields are the UTC ISO week, whether last week's report was acknowledged, and a fresh random token for that week. A failed send can retry up to three times on later successful calls with the same token. No tool name, prompt, response, FPL ID, email, persistent installation ID or device fingerprint is included. The local consent flag, week and retry state live in `~/.fpl-intelligence/telemetry.sqlite3`.
+
+The collector keeps weekly counts and a week-specific token digest for deduplication. Daily cleanup removes older weeks' digests and retains 13 weeks of totals. It does not write IP addresses to the database. Worker request logging is disabled. Cloudflare processes network metadata including IP addresses, and [infrastructure backups](https://developers.cloudflare.com/d1/reference/time-travel/) can outlive deletion. See [Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/). Questions can go to fplintelligence@proton.me.
+
+The dashboard is private. Its retention estimate divides repeat reports by the previous week's active reports. Missed reports, reinstalls, shared machines and opt-in bias affect this estimate. It cannot identify individual people.
+
 ## Optional local features
 
 ### Check your own MCP usage
@@ -127,7 +141,7 @@ Usage tracking is off by default. Set `FPL_USAGE_STATS=1` in the server process 
 
 Run `fpl-intelligence --usage` for a 28-day report, including the last two seven-day windows. Run `fpl-intelligence --clear-usage` to clear the counters. Remove the setting and restart to stop recording.
 
-Only UTC dates, tool names and call and success counts are stored in `~/.fpl-intelligence/usage.sqlite3`. The next recorded call removes days outside the window. No arguments, team IDs or responses are recorded. Nothing is sent to the maintainers. Repeat activity counts calls on this installation and cannot identify returning users.
+Only UTC dates, tool names and call and success counts are stored in `~/.fpl-intelligence/usage.sqlite3`. The next recorded call removes days outside the window. No arguments, team IDs or responses are recorded. These counters stay on your device, independent of the optional weekly report. Repeat activity counts calls on this installation and cannot identify returning users.
 
 ### Other options
 

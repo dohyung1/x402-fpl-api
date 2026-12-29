@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.32.0] - 2026-12-29
+
+- Add optional weekly participation reports with separate consent, weekly retry tokens and local controls. Default settings send no reports.
+- Add a private Korean dashboard for weekly active and repeat installations. Keep local tool counts separate.
+- Test the reporting client, duplicate handling, data retention and dashboard access in CI.
+
 ## [0.31.1] - 2026-12-29
 
 - Run the accuracy audit against a saved deadline snapshot. Isolate its data and deadline clock from the live client and reject incomplete or late snapshots.
