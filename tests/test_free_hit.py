@@ -220,3 +220,23 @@ def test_same_component_model_for_baseline_and_free_hit(league):
     sold, bought = b["elements"][:2]
     hit = hit_preview(b, fixtures, 10, 1, sold, bought)
     assert hit["net_after_hit"] == round(points[2] - points[1] - 4, 2)
+
+
+def test_rejects_repeated_player_id(league):
+    b, fixtures, ids = league
+    b["elements"].append(dict(b["elements"][0], team=5))
+    assert "error" in optimize_free_hit(b, fixtures, ids, 10, 750)
+
+
+def test_invalid_solver_output_is_never_returned(league, monkeypatch):
+    from app.algorithms import free_hit
+
+    original = free_hit._best_lineup
+
+    def invalid(*args):
+        total, xi, bench, cap = original(*args)
+        return total, [*xi, bench[0]], bench[1:], cap
+
+    monkeypatch.setattr(free_hit, "_best_lineup", invalid)
+    b, fixtures, ids = league
+    assert "error" in optimize_free_hit(b, fixtures, ids, 10, 750)

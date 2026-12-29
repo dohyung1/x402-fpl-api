@@ -95,6 +95,10 @@ League exposure covers up to 50 managers on the first standings page. A player o
 
 Title simulations are experimental. They use historical scores, the published squad and estimated chip gains. Results apply only to the managers modeled. They do not simulate future transfers or correlated player outcomes.
 
+### Checking forecast accuracy
+
+Run `uv run python scripts/evaluate_projections.py --refresh` to fetch checked results for saved pre-deadline snapshots. Omit the flag for offline scoring. The gameweek workflow saves the same report to its history artifact. Compare mean absolute error and signed bias against each baseline on matching player-weeks, including non-appearances. Empty metrics mean results are pending or unavailable.
+
 ## Optional local features
 
 - Run `fpl-intelligence --http` to serve Streamable HTTP at `http://127.0.0.1:8000/mcp` on your computer. The default transport remains stdio.
