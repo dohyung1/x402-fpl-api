@@ -963,6 +963,7 @@ def _setup_claude_desktop() -> None:
     import platform
     import shutil
     import sys
+    import tempfile
     from pathlib import Path
 
     print("\n  FPL Intelligence — Claude Desktop Setup\n")
@@ -995,28 +996,33 @@ def _setup_claude_desktop() -> None:
 
     print(f"  Config file: {config_path}")
 
-    # Read existing config or start fresh
-    if config_path.exists():
-        try:
-            config = json.loads(config_path.read_text())
-            print("  Existing config found — adding FPL server.\n")
-        except json.JSONDecodeError:
-            config = {}
-            print("  Config file exists but is invalid — creating new one.\n")
-    else:
-        config = {}
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        print("  No config file found — creating one.\n")
+    # Do not replace unknown formats, malformed settings, or linked files.
+    if config_path.is_symlink():
+        raise SystemExit("Settings are linked. Update the target manually. No changes made.")
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    before = config_path.read_bytes() if config_path.exists() else None
+    try:
+        config = json.loads(before) if before is not None else {}
+    except (ValueError, UnicodeError):
+        raise SystemExit("Invalid Claude Desktop JSON. Repair the file and rerun setup. No changes made.") from None
+    if not isinstance(config, dict) or not isinstance(config.setdefault("mcpServers", {}), dict):
+        raise SystemExit("Unexpected Claude Desktop settings format. No changes made.")
 
-    # Add/update the fpl server entry
-    if "mcpServers" not in config:
-        config["mcpServers"] = {}
-
-    already_configured = "fpl" in config["mcpServers"]
-    config["mcpServers"]["fpl"] = {"command": binary}
-
-    # Write config
-    config_path.write_text(json.dumps(config, indent=2) + "\n")
+    servers = config["mcpServers"]
+    already_configured = "fpl" in servers
+    if already_configured and not isinstance(servers["fpl"], dict):
+        raise SystemExit("Unexpected fpl settings format. No changes made.")
+    servers.setdefault("fpl", {})["command"] = binary
+    # Write a private file on the same filesystem, then atomically replace the original.
+    with tempfile.NamedTemporaryFile(dir=config_path.parent, mode="w", delete_on_close=False) as handle:
+        temp_path = Path(handle.name)
+        json.dump(config, handle, indent=2)
+        handle.write("\n")
+        handle.close()
+        current = config_path.read_bytes() if config_path.exists() else None
+        if config_path.is_symlink() or current != before:
+            raise SystemExit("Settings changed during setup. Please retry. No changes made.")
+        temp_path.replace(config_path)
 
     if already_configured:
         print("  Updated existing 'fpl' server entry.")
