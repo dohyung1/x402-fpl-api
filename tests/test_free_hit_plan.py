@@ -29,3 +29,27 @@ async def test_deadline_rollover(monkeypatch):
     assert not fpl_client._cache
     with pytest.raises(ValueError, match="deadline"):
         await fpl_client.get_bootstrap()
+
+
+async def test_gw1_basis_excludes_reacquisitions(monkeypatch):
+    from app.algorithms import transfers
+
+    monkeypatch.setattr(
+        transfers, "get_team_picks", AsyncMock(return_value={"picks": [{"element": 1}, {"element": 2}]})
+    )
+    monkeypatch.setattr(transfers, "get_team_history", AsyncMock(return_value={"chips": []}))
+    monkeypatch.setattr(
+        transfers,
+        "get_manager_transfers",
+        AsyncMock(return_value=[{"event": 3, "element_in": 2, "element_out": 3, "element_in_cost": 52}]),
+    )
+    squad = {i: {"now_cost": 55, "cost_change_start": 5} for i in (1, 2, 4)}
+    _, prices = await transfers._budget_history(1, 8, squad=squad)
+    assert prices == {1: 50, 2: 52}
+
+
+async def test_free_transfer_limits():
+    from mcp_server import chip_strategy
+
+    for n in (-1, 6, True):
+        assert (await chip_strategy(1, free_transfers=n))["isError"]

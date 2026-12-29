@@ -63,3 +63,15 @@ def test_invalid_mode(monkeypatch, args):
     monkeypatch.setattr(server, "_setup_claude_desktop", Mock())
     with pytest.raises(SystemExit, match="2"):
         server.main()
+
+
+async def test_defensive_analysis_via_sdk(monkeypatch):
+    data = {"events": [{"id": 4, "is_next": True}], "teams": [{"id": i, "short_name": str(i)} for i in [1, 2]]}
+    monkeypatch.setattr("app.algorithms.defence.get_bootstrap", AsyncMock(return_value=data))
+    monkeypatch.setattr("app.algorithms.defence.get_fixtures", AsyncMock(return_value=[]))
+    async with Client(server.mcp) as client:
+        valid = await client.call_tool("defensive_analysis", {})
+        assert valid.structured_content["gameweek"] == 4
+        assert all(row["is_blank"] for row in valid.structured_content["teams"])
+        invalid = await client.call_tool("defensive_analysis", {"gameweek": 39})
+        assert invalid.structured_content["isError"]

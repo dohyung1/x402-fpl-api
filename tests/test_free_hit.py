@@ -120,3 +120,85 @@ def test_impossible_club_limit(league):
         if player["element_type"] == 2:
             player["team"] = 1
     assert "error" in optimize_free_hit(b, fixtures, ids, 10, 750)
+
+
+def test_normal_week_budget_roll_and_combined_transfers(league):
+    from app.algorithms.free_hit import normal_week
+
+    b, fixtures, ids = league
+    # A cheaper keeper funds the forward upgrade without taking a hit.
+    b["elements"][15].update(now_cost=40)
+    b["elements"][29].update(now_cost=60, form="12", points_per_game="12")
+    sales = dict.fromkeys(ids, 50)
+
+    def plan(n, bank=0):
+        return normal_week(b, fixtures, ids, 10, bank, sales, n)
+
+    assert plan(0, 10)["moves"] == []
+    assert plan(1)["moves"] == []
+    assert plan(1, 10)["captain_id"] == 30
+    pair = plan(2)
+    assert pair["bank_tenths"] == 0
+    assert [new for _, new in pair["moves"]] == [16, 30]
+    assert pair["points"] == plan(1, 10)["points"]
+    assert len(set(pair["starting_xi"] + pair["bench"])) == 15
+    assert plan(5)["points"] == pair["points"]
+
+
+def test_normal_week_excludes_unknown_sales_blanks_and_fourth_club_player(league):
+    from app.algorithms.free_hit import normal_week
+
+    b, fixtures, ids = league
+    b["elements"][2]["team"] = 1
+    target = b["elements"][29]
+    target.update(team=1, form="30")
+
+    def plan(sales):
+        return normal_week(b, fixtures, ids, 10, 0, sales, 1)
+
+    assert not plan({15: 50})["moves"]
+    target.update(team=11)
+    fixtures[0]["team_a"] = 20
+    assert not plan({15: 50})["moves"]
+    target.update(team=9)
+    assert not plan({})["moves"]
+    assert plan({15: 50})["moves"] == [(15, 30)]
+
+
+async def test_free_transfer_can_reverse_two_week_timing(league, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.algorithms import free_hit_plan as plan
+
+    b, fixtures, ids = league
+    for x in b["elements"]:
+        x["web_name"] = str(x["id"])
+    for team in b["teams"]:
+        team["short_name"] = str(team["id"])
+    picks = {
+        "entry_history": {"bank": 0},
+        "picks": [
+            {"element": i, "position": slot, "is_captain": i == 1, "is_vice_captain": i == 3}
+            for slot, i in enumerate([1, 3, 4, 5, 8, 9, 10, 11, 13, 14, 15, 2, 6, 7, 12], 1)
+        ],
+    }
+    monkeypatch.setattr(plan, "_budget_history", AsyncMock(return_value=(set(), dict.fromkeys(ids, 50))))
+
+    def draft(b, f, ids, w, budget):
+        return {"baseline_points": 50, "free_hit_points": 65 if w == 10 else 60, "captain_id": 1}
+
+    monkeypatch.setattr(plan, "optimize_free_hit", draft)
+
+    def ordinary(b, f, ids, w, bank, sales, n):
+        assert ids == [x["element"] for x in picks["picks"]]
+        use = n and w == 10
+        return {"points": 59 if use else 50, "captain_id": 1, "moves": [(15, 30)] if use else [], "bank_tenths": 0}
+
+    monkeypatch.setattr(plan, "normal_week", ordinary)
+    for n, winning, points in [(0, 10, 115), (1, 11, 119)]:
+        result, drafts = await plan.compare_weeks(1, 9, picks, b, fixtures, [10, 11], None, n, "test")
+        first = result["two_week_routes"][0]
+        assert first["free_hit_week"] == winning
+        assert first["normal_week"]["gameweek"] != winning
+        assert first["total_points"] == points
+        assert max(drafts, key=lambda w: drafts[w]["gain"]) == winning
