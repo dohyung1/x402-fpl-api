@@ -79,6 +79,14 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `league_analyzer` | Experimental title simulations with coverage and uncertainty notes |
 | `squad_scout` | Deep scout using FPL's hidden data — ep_next, set pieces, suspension risks |
 
+## Make a weekly recap
+
+> “Use decision_report for TEAM_ID over the last five checked gameweeks with recap_language set to en. Show only the draft.”
+
+> “내 팀 TEAM_ID의 최근 확정 5주를 decision_report로 정리해 줘. recap_language는 ko로 설정하고 카톡에 붙여넣을 문구만 보여 줘.”
+
+Each line shows how many weeks had usable data. The draft leaves out names and team IDs and does not post anywhere. Your MCP client still sees the team ID you enter. Check the text before sharing. Omit `recap_language` for the full report.
+
 ## Try it with your team
 
 Replace TEAM_ID and LEAGUE_ID with this season’s IDs.

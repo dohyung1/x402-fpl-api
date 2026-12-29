@@ -215,3 +215,51 @@ async def test_report_sdk_empty_and_invalid(monkeypatch):
         mock.assert_not_called()
         response = await cli.call_tool("decision_report", {"team_id": 1})
         assert response.structured_content["summary"]["captain_returns"] == {"weeks": 0, "total": None}
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+async def test_recap_over_mcp_omits_details_and_preserves_partial_coverage(data, lang):
+    from mcp.client import Client
+
+    from mcp_server import mcp
+
+    bootstrap, history, public, live = data
+    bootstrap["elements"][0]["web_name"] = "PRIVATE_NAME"
+    bootstrap["events"].append({"id": 3, "finished": True, "data_checked": True})
+    history["current"][0].update(event_transfers_cost=0, points_on_bench=-1)
+    history["chips"].append({"event": 1, "name": "PRIVATE_CHIP"})
+    report.get_team_picks.side_effect = [public, RuntimeError("PRIVATE_ERROR")]
+    live["elements"][0]["stats"]["total_points"] = 12
+    async with Client(mcp) as client:
+        result = await client.call_tool("decision_report", {"team_id": 7654321, "recap_language": lang})
+    assert not result.is_error
+    assert set(result.structured_content) == {"recap"}
+    text = result.structured_content["recap"]
+    assert "7654321" not in text and "PRIVATE" not in text
+    assert all("PRIVATE" not in part.text and "7654321" not in part.text for part in result.content)
+    assert "GW1, GW3" in text
+    assert "12" in text and "24" not in text
+    assert "0점" in text if lang == "ko" else "0 pts" in text
+    assert "-1" in text and text.count("1/2") == 3 and "1/1" in text
+
+
+@pytest.mark.parametrize("lang", ["en", "ko"])
+async def test_recap_unavailable_and_no_checked_weeks_are_distinct(data, lang):
+    report.get_team_history.side_effect = RuntimeError()
+    report.get_team_picks.side_effect = RuntimeError()
+    text = report.decision_recap(await report.get_decision_report(1), lang)
+    assert text.count("확인 불가" if lang == "ko" else "unavailable") == 3
+    assert "0" not in text and "GW1" in text
+    data[0]["events"].clear()
+    empty = report.decision_recap(await report.get_decision_report(1), lang)
+    assert "GW1" not in empty and ("아직" if lang == "ko" else "No finished") in empty
+
+
+async def test_recap_triple_captain_negative_and_ties(data):
+    data[2]["picks"][0]["multiplier"] = 3
+    data[3]["elements"][0]["stats"]["total_points"] = -2
+    text = report.decision_recap(await report.get_decision_report(1), "ko")
+    assert "-4점" in text and "-6점" not in text and "0/1주" in text
+    data[3]["elements"][0]["stats"]["total_points"] = 11
+    text = report.decision_recap(await report.get_decision_report(1), "en")
+    assert "22 pts" in text and "1/1 comparable" in text

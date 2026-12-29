@@ -188,3 +188,48 @@ async def get_decision_report(team_id: int, gameweeks: int = 5) -> dict:
             "Totals include only weeks with evidence for that metric. Null means unavailable.",
         ],
     }
+
+
+def decision_recap(report: dict, language: str) -> str:
+    """Format only numeric evidence. Never interpolate free text from the report."""
+    if language not in ("en", "ko"):
+        raise ValueError("Unsupported recap language")
+    ko = language == "ko"
+    weeks = report["weeks"]
+    if not weeks:
+        return "아직 결과가 확정된 게임위크가 없어요." if ko else "No finished and checked gameweeks yet."
+    numbers = [w["gameweek"] for w in weeks]
+    if any(type(gw) is not int or not 1 <= gw <= 38 for gw in numbers):
+        raise ValueError("Invalid gameweek")
+    span = ", ".join(f"GW{gw}" for gw in numbers)
+    if len(numbers) > 1 and numbers == list(range(numbers[0], numbers[-1] + 1)):
+        span = f"GW{numbers[0]}–{numbers[-1]}"
+    lines = [f"FPL Intelligence · {span}"]
+    for key, en, kr in [
+        ("captain_extra_points", "Extra points from captaincy", "주장 배수 추가분"),
+        ("transfer_cost", "Transfer cost", "이적 차감"),
+        ("bench_points", "Bench points recorded by FPL", "FPL 기록상 벤치 점수"),
+    ]:
+        metric = report["summary"][key]
+        total, count = metric["total"], metric["weeks"]
+        label = kr if ko else en
+        if type(total) is not int or type(count) is not int or not 1 <= count <= len(weeks):
+            lines.append(f"{label} · " + ("확인 불가" if ko else "unavailable"))
+            continue
+        size = f"{count}/{len(weeks)}"
+        lines.append(f"{label} {total}점 ({size}주)" if ko else f"{label} · {total} pts ({size} weeks)")
+
+    gaps = [w["hindsight_gap"] for w in weeks if type(w["hindsight_gap"]) is int]
+    if gaps:
+        best = gaps.count(0)
+        lines.append(
+            f"주장이 출전한 선발 중 최고점(공동 포함)을 기록한 주차 {best}/{len(gaps)}주"
+            if ko
+            else f"Captain tied or beat every other starter who played · {best}/{len(gaps)} comparable weeks"
+        )
+    lines.append(
+        "벤치 부스트를 쓴 주에는 벤치 점수도 반영돼요."
+        if ko
+        else "Coverage is shown per metric. Bench points can count under Bench Boost."
+    )
+    return "\n".join(lines)
