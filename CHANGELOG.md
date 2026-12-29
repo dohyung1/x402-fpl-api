@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.1] - 2026-12-29
+
+- Protect Claude Desktop settings during setup. Preserve other integrations and reject malformed, linked or concurrently edited files. Clarify installation commands.
+
 ## [0.29.0] - 2026-12-29
 
 - Review checked gameweeks with decision_report, keeping captain multipliers separate from extra points. Preview two alternative transfers side by side in the dashboard.

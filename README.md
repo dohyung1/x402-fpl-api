@@ -7,7 +7,7 @@
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io)
 [![Downloads](https://img.shields.io/pypi/dw/fpl-intelligence)](https://pypistats.org/packages/fpl-intelligence)
 
-Turn Claude into your FPL analyst. Captain picks, transfer advice, rival scouting, chip timing, league predictions — powered by real-time FPL data.
+Compare FPL captain choices, transfers and chip timing with published gameweek data. Use the MCP server locally in Claude Desktop or another compatible client.
 
 <!-- mcp-name: io.github.dohyung1/fpl-intelligence -->
 
@@ -20,8 +20,10 @@ Turn Claude into your FPL analyst. Captain picks, transfer advice, rival scoutin
 Requires [Python 3.12+](https://www.python.org/downloads/).
 
 ```bash
-pip install fpl-intelligence
+python3 -m pip install --upgrade fpl-intelligence
 ```
+
+Run this in Terminal from any folder. On Windows, use `py -m pip` in place of `python3 -m pip`.
 
 ### Step 2 — Connect to Claude Desktop
 
