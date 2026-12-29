@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.31.0] - 2026-12-29
+
+- Ask `decision_report` for a short English or Korean recap. It returns only the draft, with separate coverage counts for captaincy, transfers and bench points.
+- Keep full reports as the default. Remove automatic promotional footers from unrelated answers.
+
 ## [0.30.0] - 2026-12-29
 
 - Reconcile projected and awarded bonus per fixture, including double gameweeks. Validate live and scout squads before returning a lineup.
