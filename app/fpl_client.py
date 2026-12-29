@@ -1,7 +1,6 @@
 """
 FPL API client with in-memory caching.
 
-The official FPL API is free, public, and unauthenticated.
 Base URL: https://fantasy.premierleague.com/api/
 
 Cache TTL defaults to 5 minutes (configurable via FPL_CACHE_TTL_SECONDS).
@@ -11,8 +10,11 @@ During live matches, callers that need fresh data should pass ttl=0.
 import asyncio
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -25,13 +27,36 @@ logger = logging.getLogger(__name__)
 
 _cache: dict[str, tuple[Any, float]] = {}  # key → (data, expires_at)
 
+
+class _Fetch(Protocol):
+    async def __call__(self, path: str, /, *, ttl: int | None = None) -> Any: ...
+
+
+_provider: ContextVar[tuple[_Fetch, datetime] | None] = ContextVar("fpl_provider", default=None)
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 }
 
 
+@contextmanager
+def use_provider(fetch: _Fetch, *, as_of: datetime) -> Iterator[None]:
+    """Use an isolated data source and deadline clock in the current context."""
+    if as_of.utcoffset() is None:
+        raise ValueError("as_of must be timezone-aware")
+    token = _provider.set((fetch, as_of))
+    try:
+        yield
+    finally:
+        _provider.reset(token)
+
+
 async def _fetch(path: str, ttl: int | None = None) -> Any:
     """Fetch a FPL API path, returning parsed JSON. Uses cache unless ttl=0."""
+    if (provider := _provider.get()) is not None:
+        fetch, _ = provider
+        return await fetch(path, ttl=ttl)
+
     if ttl is None:
         ttl = settings.fpl_cache_ttl_seconds
 
@@ -83,7 +108,8 @@ async def get_bootstrap() -> dict:
     data = await _fetch("/bootstrap-static/")
     if _expired_deadline(data):
         # Fixtures and manager history may also predate the deadline.
-        _cache.clear()
+        if _provider.get() is None:
+            _cache.clear()
         data = await _fetch("/bootstrap-static/", ttl=0)
         if _expired_deadline(data):
             raise ValueError("FPL has not rolled over the elapsed deadline yet. Retry after the update.")
@@ -93,7 +119,9 @@ async def get_bootstrap() -> dict:
 def _expired_deadline(data):
     for event in data.get("events", []):
         if event.get("is_next") and event.get("deadline_time"):
-            return datetime.fromisoformat(event["deadline_time"]) <= datetime.now(UTC)
+            provider = _provider.get()
+            now = provider[1] if provider is not None else datetime.now(UTC)
+            return datetime.fromisoformat(event["deadline_time"]) <= now
     return False
 
 
