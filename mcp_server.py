@@ -664,6 +664,25 @@ async def chip_strategy(
 
 
 @mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
+async def decision_report(team_id: int, gameweeks: int = 5) -> dict:
+    """Review 1–10 finished, checked gameweeks of captaincy, hits, bench points and chips.
+    Captain returns already include base points. Hindsight comparisons are descriptive.
+    Never add the extra points again or describe unconfirmed weeks as zero.
+    """
+    if err := _validate_team_id(team_id):
+        return _error(err)
+    if not 1 <= gameweeks <= 10:
+        return _error("Choose between 1 and 10 gameweeks.")
+    try:
+        from app.algorithms.report_card import get_decision_report
+
+        return await get_decision_report(team_id, gameweeks)
+    except Exception:
+        logger.exception("decision_report failed")
+        return _error("Unable to check decision history. Verify the public team ID and retry.")
+
+
+@mcp.tool(structured_output=True, annotations=PUBLIC_FPL_READ)
 async def rival_battle(league_id: int, team_id: int, rival_id: int | None = None) -> dict:
     """Compare next-week captain scenarios against one classic league rival.
     Defaults to the closest points gap on the first standings page. The last published

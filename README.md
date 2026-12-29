@@ -65,12 +65,13 @@ https://fantasy.premierleague.com/leagues/YOUR_LEAGUE_ID/standings/c
 | `chip_strategy` | Compare two Free Hit timings including free transfers in the other week. Override the history estimate with `free_transfers` (0–5). Pass total funds including bank as `free_hit_budget_m` if known. |
 | `chip_deadlines` | Chips at risk of expiring, deadlines in UK time and UTC, and Free Hit cooldowns |
 | `league_exposure` | See who gains on each player point using published captain and bench multipliers |
-| `fpl_dashboard` | View your XI and bench, then preview a single transfer in compatible MCP Apps clients |
+| `fpl_dashboard` | View your XI and bench, then compare two alternative single transfers side by side in compatible MCP Apps clients |
 | `differential_finder` | Hidden gems outperforming their ownership |
 | `defensive_analysis` | Compare club clean sheets, goals conceded, home and away splits and upcoming opponents’ last five results |
 | `fixture_outlook` | Teams ranked by upcoming fixture difficulty |
 | `price_predictions` | Indicators of potential price changes |
 | `live_points` | Live score, projected bonus, auto-sub scenarios |
+| `decision_report` | Review captain points, chips, bench returns and transfer costs for up to 10 checked weeks |
 | `rival_battle` | Test captain choices against one rival using fixed published lineups and 10,000 illustrative simulations |
 | `rival_tracker` | Spy on mini-league rivals — differentials, weaknesses, predicted moves |
 | `league_analyzer` | Experimental title simulations with coverage and uncertainty notes |
@@ -84,6 +85,7 @@ Replace TEAM_ID and LEAGUE_ID with this season’s IDs.
 - “Everyone in LEAGUE_ID owns my captain. For TEAM_ID, whose goals actually help me catch up?”
 - “Open fpl_dashboard for TEAM_ID. Show me one transfer I can still afford after a £0.1m price rise. Flag any uncertain selling price.”
 - “Compare my two best captain options for TEAM_ID. Give me one reason to go against the favourite.”
+- “Run decision_report for TEAM_ID. How many extra points did my captains add over the last five checked gameweeks? Show missing results separately.”
 - “Use rival_battle for TEAM_ID in league LEAGUE_ID. How often do I win the week versus finish ahead of my closest rival? Explain what could change.” The model uses the first standings page and holds transfers and chips fixed. These scenarios are uncalibrated.
 - “Run league_analyzer for LEAGUE_ID. How much of the league did you cover, and which assumptions matter most?”
 

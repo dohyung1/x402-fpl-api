@@ -1,5 +1,6 @@
-"""Read-only MCP App for exploring one listed transfer at a time."""
+"""Read-only MCP App for comparing independent single-transfer projections."""
 
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from html import escape
@@ -35,16 +36,35 @@ def _player(row, id_key):
         if not isinstance(value, str) or not value.strip():
             raise ValueError
         fields[key] = " ".join(value.split())
+    for key, source in (("form", "form"), ("ppg", "ppg" if id_key == "id" else "points_per_game")):
+        value = row.get(source)
+        if type(value) in (int, float) and -100 <= value <= 100:
+            fields[key] = value
     return dict(fields, element_id=_positive_id(row[id_key]), cost=_price(row["cost"]) / 10)
 
 
-def _scenarios(suggestions, squad, bank):
+def _formation(players):
+    totals = Counter(p["position"] for p in players)
+    xi = Counter(p["position"] for p in players if p["starter"])
+    if totals != {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}:
+        return None
+    if xi["GKP"] != 1 or xi["DEF"] < 3 or xi["MID"] < 2 or xi["FWD"] < 1:
+        return None
+    return f"{xi['DEF']}-{xi['MID']}-{xi['FWD']}"
+
+
+def _scenarios(suggestions, squad, bank, formation):
     if not isinstance(suggestions, list):
         return
     for suggestion in suggestions:
         try:
             outgoing = squad[_positive_id(suggestion["transfer_out"]["id"])]
             options = suggestion["transfer_in_options"]
+            selling = suggestion.get("selling_price_m")
+            market = _price(outgoing["cost"])
+            proceeds = market if selling is None else _price(selling)
+            if proceeds > market:
+                continue
         except (KeyError, TypeError, ValueError):
             continue
         if not isinstance(options, list):
@@ -56,11 +76,21 @@ def _scenarios(suggestions, squad, bank):
                 continue
             if incoming["element_id"] in squad or incoming["position"] != outgoing["position"]:
                 continue
-            selling = suggestion.get("selling_price_m")
-            cost = _price(incoming["cost"]) - _price(outgoing["cost"] if selling is None else selling)
+            cost = _price(incoming["cost"]) - proceeds
+            if cost > bank:
+                continue
+            # Keep price comparisons for incomplete position data, never project an invalid XI.
+            clubs = Counter(p["team"] for p in squad.values())
+            clubs[outgoing["team"]] -= 1
+            clubs[incoming["team"]] += 1
+            if formation and max(clubs.values()) > 3:
+                continue
             yield {
                 "out_id": outgoing["element_id"],
                 "incoming": incoming,
+                "selling_price": proceeds / 10,
+                "bank_is_upper_bound": selling is None,
+                "preview_available": formation is not None,
                 "estimated_cost": cost / 10,
                 "estimated_bank": (bank - cost) / 10,
             }
@@ -90,15 +120,18 @@ def _dashboard(hub, team_id):
 
     ordered = sorted(squad.values(), key=lambda p: p["slot"])
     bank = _price(hub["bank"])
-    scenarios = list(_scenarios(hub.get("transfer_suggestions"), squad, bank))
+    formation = _formation(ordered)
+    scenarios = list(_scenarios(hub.get("transfer_suggestions"), squad, bank, formation))
     data = {
         "team_id": team_id,
         "bank": bank / 10,
+        "formation": formation,
         "starters": ordered[:11],
         "bench": ordered[11:],
         "scenarios": scenarios,
     }
     lines = [f"Team {team_id} · Bank £{bank / 10:.1f}m"]
+    lines.append(f"Formation {formation}" if formation else "Invalid squad formation. Price estimates only.")
     for label, players in (("Starting XI", data["starters"]), ("Bench", data["bench"])):
         lines.append(label)
         for p in players:
@@ -108,9 +141,11 @@ def _dashboard(hub, team_id):
     for scenario in scenarios:
         old = squad[scenario["out_id"]]
         new = scenario["incoming"]
+        basis = "upper bound" if scenario["bank_is_upper_bound"] else "estimated"
+        role = "Starting XI" if old["starter"] else "Bench"
         lines.append(
-            f"{old['name']} ({old['team']}) → {new['name']} ({new['team']}) "
-            f"£{new['cost']:.1f}m · net £{scenario['estimated_cost']:+.1f}m · bank £{scenario['estimated_bank']:.1f}m"
+            f"{role} · {old['name']} ({old['team']}) → {new['name']} ({new['team']}) "
+            f"£{new['cost']:.1f}m · net £{scenario['estimated_cost']:+.1f}m · bank £{scenario['estimated_bank']:.1f}m ({basis})"
         )
     lines.append(_NOTE)
     return types.CallToolResult(
@@ -135,7 +170,7 @@ def register_dashboard(mcp: MCPServer, get_hub: Callable[[int], Awaitable[dict]]
 
     @mcp.tool(meta={"ui": {"resourceUri": _URI}}, annotations=PUBLIC_FPL_READ)
     async def fpl_dashboard(team_id: int) -> types.CallToolResult:
-        """Show the starting XI, bench and estimated cost of each listed single transfer."""
+        """Compare two independent single transfers, starting XIs, benches and estimated bank balances."""
         if not 1 <= team_id <= 20_000_000:
             message = "Invalid FPL team ID."
         else:
@@ -162,7 +197,13 @@ body{margin:0;padding:16px;color:CanvasText;background:Canvas}
 h1{font-size:20px;margin:0 0 12px} h2{font-size:16px;margin:16px 0 6px}
 select{display:block;width:100%;font:inherit;padding:9px;border-radius:8px;margin:5px 0 10px}
 output{display:block;font-weight:650;color:var(--accent);font-variant-numeric:tabular-nums}
-section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:7px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:6px}
+label{min-width:0;font-weight:650}
+button{font:inherit;padding:7px 12px;border-radius:8px}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+output{margin:10px 0;overflow-wrap:anywhere}
+p{margin:5px 0 12px}
+article{font-variant-numeric:tabular-nums}
 article{padding:9px;border-radius:8px;background:color-mix(in srgb,CanvasText 6%,Canvas);overflow-wrap:anywhere}
 strong{display:block}small,footer{font-size:12px;opacity:.8}
 .new{box-shadow:inset 0 0 0 2px var(--accent);color:var(--accent)}
@@ -183,41 +224,88 @@ function element(tag, text) {
 const money = n => (n < 0 ? "−" : "") + "£" + Math.abs(n).toFixed(1) + "m";
 function show(data) {
   const players = [...data.starters, ...data.bench];
-  const label = element("label", "Team " + data.team_id + " · Preview one transfer");
-  const select = element("select", "");
-  select.append(element("option", "Keep current squad"));
-  for (const move of data.scenarios) {
-    const old = players.find(p => p.element_id === move.out_id);
-    const next = move.incoming;
-    select.append(element("option", old.name+" ("+old.team+") → "+next.name+" ("+next.team+")"));
-  }
-  select.disabled = !data.scenarios.length;
-  if (select.disabled) select.options[0].textContent = "No listed alternatives";
-  label.append(select);
+  const moves = data.scenarios.filter(move => data.formation && move.preview_available);
+  const intro = element("p", "Team " + data.team_id + " · " + (data.formation
+    ? "Formation " + data.formation + " · Each plan starts from the same squad and bank."
+    : "Invalid squad formation. Transfers disabled. See text result for price estimates."));
+  const controls = element("div", "");
+  controls.className = "pair";
   const summary = element("output", "");
+  summary.className = "pair";
+  summary.setAttribute("aria-live", "polite");
+  summary.setAttribute("aria-atomic", "true");
   const grid = element("div", "");
-  main.replaceChildren(label, summary, grid);
+  const reset = element("button", "Reset both plans");
+  reset.disabled = !moves.length;
+  const describe = p => p.name + " (" + p.team + ")";
+  const selects = ["Plan A", "Plan B"].map((name, column) => {
+    const label = element("label", name);
+    const select = element("select", "");
+    select.append(element("option", moves.length ? "Current squad" : "No listed alternatives"));
+    for (const move of moves) {
+      const old = players.find(p => p.element_id === move.out_id);
+      select.append(element("option", describe(old) + " → " + describe(move.incoming)));
+    }
+    select.disabled = !moves.length;
+    select.selectedIndex = moves.length ? column : 0;
+    select.addEventListener("change", render);
+    label.append(select);
+    controls.append(label);
+    return select;
+  });
   function render() {
-    const move = data.scenarios[select.selectedIndex - 1];
-    summary.textContent = move
-      ? "Est. net cost " + money(move.estimated_cost) + " · Bank " + money(move.estimated_bank)
-      : "Bank " + money(data.bank);
+    const plans = selects.map(select => moves[select.selectedIndex - 1]);
+    summary.replaceChildren(...plans.map((move, i) => {
+      const title = i ? "Plan B" : "Plan A";
+      if (!move) return element("span", title + " · Current bank " + money(data.bank));
+      const bank = move.bank_is_upper_bound ? "Bank at most " : "Est. bank ";
+      return element("span", title + " · Net cost " + money(move.estimated_cost) + " · " + bank + money(move.estimated_bank));
+    }));
     grid.replaceChildren();
-    for (const [title, group] of [["Starting XI", data.starters], ["Bench · 4", data.bench]]) {
-      const section = element("section", "");
-      grid.append(element("h2", title), section);
-      for (const player of group) {
-        const changed = move?.out_id === player.element_id;
-        const p = changed ? move.incoming : player;
+    function pair(makeCard) {
+      const row = element("div", "");
+      row.className = "pair";
+      plans.forEach((move, i) => {
         const card = element("article", "");
-        if (changed) card.className = "new";
-        card.append(element("strong", p.name + (changed ? " · IN" : p.captain ? " (C)" : "")),
-                    element("small", p.position+" · "+p.team+" · "+money(p.cost)));
-        section.append(card);
+        card.setAttribute("aria-label", i ? "Plan B" : "Plan A");
+        makeCard(card, move);
+        row.append(card);
+      });
+      grid.append(row);
+    }
+    pair((card, move) => {
+      if (!move) {
+        card.textContent = "Current squad · No transfer";
+        return;
+      }
+      const old = players.find(p => p.element_id === move.out_id);
+      card.append(element("strong", "Out · " + describe(old) + " · " + money(move.selling_price)),
+                  element("strong", "In · " + describe(move.incoming) + " · " + money(move.incoming.cost)),
+                  element("small", (old.starter ? "Starting XI" : "Bench") +
+                    (old.captain ? " · Choose a new captain" : "") +
+                    (move.bank_is_upper_bound ? " · Market value used" : " · Estimated sale")));
+    });
+    for (const [title, group] of [["Starting XI", data.starters], ["Bench · 4", data.bench]]) {
+      grid.append(element("h2", title));
+      for (const player of group) {
+        pair((card, move) => {
+          const changed = move?.out_id === player.element_id;
+          const p = changed ? move.incoming : player;
+          if (changed) card.className = "new";
+          const details = [p.position, p.team, money(p.cost)];
+          if (Number.isFinite(p.form)) details.push("Form " + p.form);
+          if (Number.isFinite(p.ppg)) details.push(p.ppg + " pts/game");
+          card.append(element("strong", p.name + (changed ? " · IN" : p.captain ? " (C)" : "")),
+                      element("small", details.join(" · ")));
+        });
       }
     }
   }
-  select.addEventListener("change", render);
+  reset.addEventListener("click", () => {
+    for (const select of selects) select.selectedIndex = 0;
+    render();
+  });
+  main.replaceChildren(intro, controls, reset, summary, grid);
   render();
 }
 const send = message => window.parent.postMessage({jsonrpc:"2.0", ...message}, "*");
@@ -244,6 +332,6 @@ window.addEventListener("message", ({source, data}) => {
   }
 });
 send({id:1, method:"ui/initialize", params:{protocolVersion:"2026-01-26",
-  appInfo:{name:"fpl-planner", version:"1.0.0"}, appCapabilities:{}}});
+  appInfo:{name:"fpl-planner", version:"0.29.0"}, appCapabilities:{}}});
 </script></body></html>"""
 )
