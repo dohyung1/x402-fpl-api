@@ -66,7 +66,7 @@ jobs:
       - name: Capture before deadline
         id: capture
         run: |
-          mkdir -p data/snapshots data/backtests
+          mkdir -p data/snapshots data/backtests data/results
           touch "$RUNNER_TEMP/gw-start"
           uv run python scripts/snapshot_gw.py
 
@@ -74,11 +74,19 @@ jobs:
         if: "!cancelled() && steps.capture.outcome != 'skipped'"
         run: uv run python scripts/snapshot_gw.py --post-gw
 
+      - name: Evaluate experimental projections on checked results
+        if: "!cancelled() && steps.capture.outcome == 'success'"
+        run: |
+          report="$RUNNER_TEMP/projections.json"
+          uv run python scripts/evaluate_projections.py --refresh > "$report"
+          jq -r '"Scored \(.coverage.weeks_scored) of \(.coverage.snapshots) snapshots. Player-weeks = \(.model.n). Mean absolute error = \(.model.mae // "pending")."' "$report" >> "$GITHUB_STEP_SUMMARY"
+          cmp -s "$report" data/backtests/projections.json || cp "$report" data/backtests/projections.json
+
       - name: Check for new or refreshed data
         id: changes
         if: "!cancelled() && steps.capture.outcome != 'skipped'"
         run: |
-          if [[ -n "$(find data/snapshots data/backtests -name '*.json' -newer "$RUNNER_TEMP/gw-start" -print -quit)" ]]; then
+          if [[ -n "$(find data/snapshots data/backtests data/results -name '*.json' -newer "$RUNNER_TEMP/gw-start" -print -quit)" ]]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -91,5 +99,6 @@ jobs:
           path: |
             data/snapshots
             data/backtests
+            data/results
           if-no-files-found: error
           retention-days: 30

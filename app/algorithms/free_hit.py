@@ -160,6 +160,8 @@ def _search(pool, scores, costs, positions, clubs, budget):
 def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths, *, components=False) -> dict:
     """Return player IDs and captain-inclusive projections, or an error message."""
     players = {p["id"]: p for p in bootstrap["elements"]}
+    if len(players) != len(bootstrap["elements"]):
+        return {"error": "Duplicate player identity in FPL data"}
     positions = {i: p["element_type"] for i, p in players.items()}
     clubs = {i: p["team"] for i, p in players.items()}
     costs = {i: p.get("now_cost") or 0 for i, p in players.items()}
@@ -192,6 +194,25 @@ def optimize_free_hit(bootstrap, fixtures, squad_ids, gameweek, budget_tenths, *
                 "captain_id": captain,
                 "cost_tenths": cost,
             }
+    if best:
+        # Validate the final lineup independently of the search implementation.
+        xi, bench = result["starting_xi"], result["bench"]
+        selected = set(xi) | set(bench)
+        if not (
+            len(xi) == 11
+            and len(bench) == 4
+            and len(selected) == 15
+            and selected <= pool
+            and result["captain_id"] in xi
+            and Counter(positions[i] for i in selected) == QUOTA
+            and max(Counter(clubs[i] for i in selected).values()) <= 3
+            and sum(costs[i] for i in selected) == result["cost_tenths"] <= budget_tenths
+            and Counter(positions[i] for i in xi)[1] == 1
+            and sum(positions[i] == 2 for i in xi) >= 3
+            and sum(positions[i] == 3 for i in xi) >= 2
+            and any(positions[i] == 4 for i in xi)
+        ):
+            return {"error": "Free Hit draft failed lineup validation"}
     return result if best else {"error": "No affordable legal Free Hit squad with 11 projected starters found"}
 
 

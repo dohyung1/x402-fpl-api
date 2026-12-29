@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.27.0] - 2026-12-29
+
+- Evaluate pre-deadline forecasts against checked results and paired baselines. Reject duplicate IDs and invalid Free Hit lineups.
+
 ## [0.26.0] - 2026-12-29
 
 - Add experimental position-aware point projections with scoring breakdowns and opt-in Free Hit modeling.
