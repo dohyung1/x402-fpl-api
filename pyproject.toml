@@ -65,4 +65,4 @@ select = ["E", "F", "I", "W"]
 ignore = ["E501"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/app", "/mcp_server.py", "/tests", "/LICENSE", "/README.md", "/pyproject.toml"]
+include = ["/app", "/mcp_server.py", "/mcpize_server.py", "/tests", "/LICENSE", "/README.md", "/pyproject.toml"]
