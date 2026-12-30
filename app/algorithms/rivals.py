@@ -12,7 +12,7 @@ Given a league_id and the user's team_id, this algorithm:
 
 import asyncio
 
-from app.algorithms import INJURY_STATUSES
+from app.algorithms import INJURY_STATUSES, selectable
 from app.algorithms.captain import _build_fixture_map
 from app.fpl_client import (
     get_bootstrap,
@@ -20,7 +20,6 @@ from app.fpl_client import (
     get_fixtures,
     get_league_standings,
     get_manager_transfers,
-    get_next_gameweek,
     get_team_picks,
 )
 
@@ -42,7 +41,8 @@ async def get_rival_analysis(league_id: int, team_id: int) -> dict:
     )
 
     current_gw = get_current_gameweek(bootstrap)
-    next_gw = get_next_gameweek(bootstrap)
+    # A current event is useful for published picks but cannot stand in for a future deadline.
+    next_gw = next((gw["id"] for gw in bootstrap["events"] if gw.get("is_next")), None)
     players_by_id = {p["id"]: p for p in bootstrap["elements"]}
     teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
 
@@ -93,15 +93,18 @@ async def get_rival_analysis(league_id: int, team_id: int) -> dict:
     )
 
     # Build fixture map for next GW (for player scoring context)
-    fixture_map = _build_fixture_map(fixtures, next_gw, teams_by_id=teams_by_id)
+    fixture_map = _build_fixture_map(fixtures, next_gw, teams_by_id=teams_by_id) if next_gw else {}
+    planning_gw = next_gw if fixture_map else None
 
     # Analyze each rival
     rival_analyses = []
+    picks_by_entry = {}
     for i, rival in enumerate(rival_standings):
         rival_picks_data = all_picks[i + 1]  # +1 because user is index 0
         if isinstance(rival_picks_data, Exception):
             continue
 
+        picks_by_entry[rival["entry"]] = rival_picks_data
         rival_picks = rival_picks_data.get("picks", [])
         rival_player_ids = {p["element"] for p in rival_picks}
         rival_captain_id = next(
@@ -123,6 +126,7 @@ async def get_rival_analysis(league_id: int, team_id: int) -> dict:
             rival_cap = players_by_id.get(rival_captain_id, {})
             user_cap = players_by_id.get(user_captain_id, {})
             captain_info = {
+                "gameweek": current_gw,
                 "rival_captain": {
                     "player_id": rival_cap.get("id"),
                     "name": rival_cap.get("web_name", "?"),
@@ -140,7 +144,7 @@ async def get_rival_analysis(league_id: int, team_id: int) -> dict:
         point_gap = user_standing["total"] - rival["total"]
 
         # Rival squad weaknesses
-        weaknesses = _find_weaknesses(rival_picks, players_by_id, fixture_map, teams_by_id)
+        weaknesses = _find_weaknesses(rival_picks, players_by_id, fixture_map, teams_by_id) if fixture_map else []
 
         rival_analyses.append(
             {
@@ -170,32 +174,23 @@ async def get_rival_analysis(league_id: int, team_id: int) -> dict:
         if isinstance(transfers, Exception):
             continue
         rival["recent_transfers"] = _format_transfers(transfers, players_by_id, teams_by_id, current_gw)
-        rival["transfer_prediction"] = _predict_next_move(
-            rival["team_id"],
-            [p for r in rival_analyses if r["team_id"] == rival["team_id"] for p in []],
-            transfers,
-            players_by_id,
-            teams_by_id,
-            fixture_map,
-            # Get rival's actual picks
-            next(
-                (all_picks[j + 1] for j, r in enumerate(rival_standings) if r["entry"] == rival["team_id"]),
-                {},
-            ),
-        )
+        if fixture_map:
+            rival["transfer_prediction"] = _predict_next_move(
+                players_by_id, teams_by_id, fixture_map, picks_by_entry[rival["team_id"]]
+            )
 
-    # Strategic summary
-    strategy = _build_strategy(user_standing, rival_analyses, players_by_id, teams_by_id, fixture_map)
-
-    # Determine if current GW is finished — if so, frame analysis for next GW
-    current_event = next((gw for gw in bootstrap["events"] if gw["id"] == current_gw), {})
-    planning_gw = next_gw if current_event.get("finished") else current_gw
+    if planning_gw is None:
+        strategy = ["Upcoming fixtures unavailable. Transfer predictions and fixture advice are withheld."]
+    else:
+        strategy = _build_strategy(rival_analyses, players_by_id, fixture_map)
 
     return {
         "league_id": league_id,
         "league_name": league_info.get("name", "Unknown"),
         "total_managers": len(standings),
-        "gameweek": planning_gw,
+        "gameweek": planning_gw or current_gw,
+        "planning_gameweek": planning_gw,
+        "picks_gameweek": current_gw,
         "standings_as_of_gw": current_gw,
         "your_position": {
             "rank": user_standing["rank"],
@@ -237,7 +232,9 @@ def _format_player_list(
                 "form": float(p.get("form") or 0),
                 "points_per_game": float(p.get("points_per_game") or 0),
                 "cost": p.get("now_cost", 0) / 10,
-                "next_fixture": ", ".join(next_opponents) if next_opponents else "Blank",
+                "next_fixture": ", ".join(next_opponents)
+                if next_opponents
+                else ("Blank" if fixture_map else "Unknown"),
             }
         )
     # Sort by form descending
@@ -340,16 +337,13 @@ def _format_transfers(
 
 
 def _predict_next_move(
-    rival_team_id: int,
-    _unused: list,
-    transfers: list[dict],
     players_by_id: dict,
     teams_by_id: dict,
     fixture_map: dict,
     rival_picks_data: dict,
 ) -> dict:
     """
-    Predict a rival's likely next transfer based on their squad and patterns.
+    Estimate potential transfer targets from the published squad and current form.
 
     Heuristics:
     - Injured starters are top transfer-out candidates
@@ -448,7 +442,7 @@ def bootstrap_top_transfers_in(
         form = float(p.get("form") or 0)
         if form < 5.0:
             continue
-        if p.get("status") in INJURY_STATUSES:
+        if not selectable(p):
             continue
 
         player_fixes = fixture_map.get(p.get("team"), [])
@@ -476,55 +470,48 @@ def bootstrap_top_transfers_in(
     return candidates[:5]
 
 
-def _build_strategy(
-    user_standing: dict,
-    rival_analyses: list[dict],
-    players_by_id: dict,
-    teams_by_id: dict,
-    fixture_map: dict,
-) -> list[str]:
-    """Build strategic recommendations based on rival analysis."""
+def _build_strategy(rival_analyses: list[dict], players_by_id: dict, fixture_map: dict) -> list[str]:
+    """Only highlight selectable differentials with a fixture in the planning week."""
     tips = []
 
-    # Rivals ahead
+    def eligible(players):
+        return [
+            diff
+            for diff in players
+            if (player := players_by_id.get(diff["player_id"]))
+            and selectable(player)
+            and fixture_map.get(player["team"])
+        ]
+
     rivals_ahead = [r for r in rival_analyses if r["point_gap"] < 0]
     rivals_behind = [r for r in rival_analyses if r["point_gap"] > 0]
 
-    if rivals_ahead:
-        closest_ahead = min(rivals_ahead, key=lambda r: abs(r["point_gap"]))
-        gap = abs(closest_ahead["point_gap"])
-        tips.append(
-            f"You're {gap}pts behind {closest_ahead['manager_name']} (rank {closest_ahead['rank']}). "
-            f"You share {closest_ahead['shared_players']} players — "
-            f"focus on your {len(closest_ahead['your_differentials'])} differentials to close the gap."
-        )
+    def points(gap):
+        return f"{abs(gap)} point" if abs(gap) == 1 else f"{abs(gap)} points"
 
-        # Check if rival's captain is different
-        cap = closest_ahead.get("captain", {})
-        if cap and not cap.get("same_captain"):
-            tips.append(
-                f"{closest_ahead['manager_name']} captained {cap['rival_captain']['name']}. "
-                f"If your captain {cap['your_captain']['name']} outscores theirs, you gain double the margin."
-            )
+    if rivals_ahead:
+        closest = max(rivals_ahead, key=lambda r: r["point_gap"])
+        tips.append(
+            f"You're {points(closest['point_gap'])} behind {closest['manager_name']} (rank {closest['rank']}). "
+            f"You share {closest['shared_players']} players in the published squads."
+        )
 
     if rivals_behind:
-        closest_behind = min(rivals_behind, key=lambda r: r["point_gap"])
-        gap = closest_behind["point_gap"]
+        closest = min(rivals_behind, key=lambda r: r["point_gap"])
+        threats = eligible(closest["their_differentials"])
         tips.append(
-            f"You're {gap}pts ahead of {closest_behind['manager_name']}. "
-            f"They have {len(closest_behind['their_differentials'])} players you don't — "
-            f"watch for hauls from those differentials."
+            f"You're {points(closest['point_gap'])} ahead of {closest['manager_name']}. "
+            f"Their published squad has {len(threats)} playable differential{'s' if len(threats) != 1 else ''}."
         )
 
-    # Differential exploitation
     for rival in rival_analyses[:2]:
-        for diff in rival.get("your_differentials", [])[:2]:
-            if diff["form"] >= 5.0:
-                tips.append(
-                    f"Your differential {diff['name']} (form {diff['form']}) isn't in "
-                    f"{rival['manager_name']}'s squad — a haul here widens the gap."
-                )
-                break
+        options = eligible(rival["your_differentials"])
+        if options and options[0]["form"] >= 5.0:
+            diff = options[0]
+            tips.append(
+                f"Consider {diff['name']} (form {diff['form']}, {diff['next_fixture']}). "
+                f"They weren't in {rival['manager_name']}'s published squad."
+            )
 
     # Weakness exploitation
     for rival in rival_analyses[:2]:
@@ -536,6 +523,6 @@ def _build_strategy(
                 break
 
     if not tips:
-        tips.append("Your league is tight — every captain pick and transfer counts.")
+        tips.append("No additional recommendations from the available squad comparisons.")
 
     return tips

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.32.2] - 2026-12-30
+
+- Separate published squads and captains from next-gameweek fixture advice in the rival tracker. Remove the incorrect automatic double-margin claim.
+- Skip unavailable players and blanks in rival transfer targets and differential tips. Withhold predictions if the upcoming schedule is unavailable.
+
 ## [0.32.1] - 2026-12-29
 
 - Offer weekly reporting once during interactive Claude Desktop setup. Press Enter to decline. Existing choices are respected and automated installs stay unattended.

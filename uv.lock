@@ -729,7 +729,7 @@ wheels = [
 
 [[package]]
 name = "fpl-intelligence"
-version = "0.32.1"
+version = "0.32.2"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
