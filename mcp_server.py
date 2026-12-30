@@ -770,6 +770,8 @@ async def rival_tracker(league_id: int, team_id: int) -> dict:
 
     Compares your squad against nearby rivals, finds differentials (players you have that they don't),
     identifies rival weaknesses, predicts their likely next transfers, and suggests counter-strategies.
+    Picks and captains are historical (picks_gameweek). Use planning_gameweek for upcoming fixtures
+    and advice. If it is null, do not infer blank weeks or future transfers from this report.
 
     The user needs their league ID (from the mini-league URL: fantasy.premierleague.com/leagues/LEAGUE_ID/standings/c)
     and their team ID.
