@@ -1,10 +1,11 @@
 # MCPize manifest - https://mcpize.com
 version: 1
 runtime: python
+entry: mcpize_server.py
 build:
   install: pip install -e .
 startCommand:
-  type: stdio
+  type: http
   command: python
   args:
-    - mcp_server.py
+    - mcpize_server.py
