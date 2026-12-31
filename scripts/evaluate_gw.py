@@ -28,11 +28,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.algorithms import selectable  # noqa: E402
 from app.algorithms.captain import (  # noqa: E402
+    ALGORITHM_VERSION,
     _build_fixture_map,
     rank_captains,
 )
 from app.algorithms.differentials import _differential_score  # noqa: E402
-from app.replay import load_replays  # noqa: E402
+from app.replay import load_replays, played_ranks  # noqa: E402
 
 EVAL_CSV = PROJECT_ROOT / "data" / "evaluation.csv"
 EVAL_JSON = PROJECT_ROOT / "data" / "evaluation.json"
@@ -53,6 +54,7 @@ CSV_COLUMNS = [
     "most_owned_pts",
     "most_owned_rank",
     "diff_hits_top50",
+    "diff_count",
     "diff_total_pts",
     "diff_avg_pts",
     "algo_total_pts",
@@ -96,9 +98,9 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
 
     player_points.sort(key=lambda x: x["points"], reverse=True)
 
-    # Assign ranks (handle ties)
-    for i, pp in enumerate(player_points):
-        pp["rank"] = i + 1
+    ranks = played_ranks(live_data)
+    for pp in player_points:
+        pp["rank"] = ranks.get(pp["id"], len(ranks) + 1)
 
     points_by_id = {pp["id"]: pp for pp in player_points}
 
@@ -114,9 +116,9 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
     captain_pts = captain_info.get("points", 0)
     captain_rank = captain_info.get("rank", 999)
 
-    top3_hit = 1 if captain_rank <= 3 else 0
-    top5_hit = 1 if captain_rank <= 5 else 0
-    top10_hit = 1 if captain_rank <= 10 else 0
+    top3_hit = 1 if top_pick["id"] in ranks and captain_rank <= 3 else 0
+    top5_hit = 1 if top_pick["id"] in ranks and captain_rank <= 5 else 0
+    top10_hit = 1 if top_pick["id"] in ranks and captain_rank <= 10 else 0
 
     # --- 2. BASELINES ---
     # Haaland baseline
@@ -159,7 +161,7 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
         dp_rank = dp_info.get("rank", 999)
         diff_total_pts += dp_pts
         diff_count += 1
-        if dp_rank <= 50:
+        if dp["id"] in ranks and dp_rank <= 50:
             diff_hits_top50 += 1
 
     diff_avg_pts = round(diff_total_pts / max(1, diff_count), 1)
@@ -167,7 +169,7 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
     return {
         "season": bootstrap["season"],
         "gw": gw,
-        "algo_version": "2.5",
+        "algo_version": ALGORITHM_VERSION,
         "captain_name": top_pick["web_name"],
         "captain_pts": captain_pts,
         "captain_rank": captain_rank,
@@ -180,6 +182,7 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
         "most_owned_pts": most_owned_pts,
         "most_owned_rank": most_owned_rank,
         "diff_hits_top50": diff_hits_top50,
+        "diff_count": diff_count,
         "diff_total_pts": diff_total_pts,
         "diff_avg_pts": diff_avg_pts,
         "algo_total_pts": captain_pts,  # running total updated below
@@ -190,6 +193,7 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
             {
                 "name": p["web_name"],
                 "actual_pts": points_by_id.get(p["id"], {}).get("points", 0),
+                "played": p["id"] in ranks,
                 "actual_rank": points_by_id.get(p["id"], {}).get("rank", 999),
             }
             for p in top5_picks
@@ -202,7 +206,9 @@ def _evaluate(gw: int, bootstrap: dict, live_data: dict) -> dict | None:
             }
             for dp in top_diffs[:5]
         ],
-        "actual_top5": [{"name": pp["name"], "points": pp["points"]} for pp in player_points[:5]],
+        "actual_top5": [
+            {"name": pp["name"], "points": pp["points"]} for pp in player_points if ranks.get(pp["id"], 6) <= 5
+        ],
     }
 
 
@@ -246,8 +252,9 @@ def _print_result(result: dict):
     # Our top 5
     print("\n  OUR TOP 5 vs ACTUAL")
     for p in result.get("top5_picks", []):
-        marker = "★" if p["actual_rank"] <= 10 else " "
-        print(f"    {marker} {p['name']:18} → {p['actual_pts']:3} pts (rank #{p['actual_rank']})")
+        marker = "★" if p["played"] and p["actual_rank"] <= 10 else " "
+        label = f"rank #{p['actual_rank']}" if p["played"] else "did not play"
+        print(f"    {marker} {p['name']:18} → {p['actual_pts']:3} pts ({label})")
 
     # Actual top 5
     print("\n  ACTUAL TOP 5 SCORERS")
@@ -256,7 +263,7 @@ def _print_result(result: dict):
 
     # Differentials
     print("\n  DIFFERENTIALS")
-    print(f"    Hits in top 50:    {result['diff_hits_top50']}/10")
+    print(f"    Hits in top 50:    {result['diff_hits_top50']}/{result['diff_count']}")
     print(f"    Avg pts:           {result['diff_avg_pts']}")
     for d in result.get("top_differentials", []):
         print(f"      {d['name']:18} ({d['ownership']:.1f}%) → {d['actual_pts']} pts")
@@ -279,7 +286,8 @@ def _print_season_summary(results: list[dict]):
     top10_rate = sum(r["top10_hit"] for r in results) / n * 100
 
     avg_rank = sum(r["captain_rank"] for r in results) / n
-    avg_diff_hits = sum(r["diff_hits_top50"] for r in results) / n
+    diff_hits = sum(r["diff_hits_top50"] for r in results)
+    diff_count = sum(r["diff_count"] for r in results)
 
     print(f"\n{'═' * 70}")
     print(f"  SEASON SUMMARY — {n} gameweeks evaluated")
@@ -303,7 +311,7 @@ def _print_season_summary(results: list[dict]):
     print(f"    vs Most owned:     {sign2}{diff2} pts")
 
     print("\n  DIFFERENTIALS")
-    print(f"    Avg top-50 hits:   {avg_diff_hits:.1f}/10 per GW")
+    print(f"    Total top-50 hits: {diff_hits}/{diff_count}")
     print()
 
 

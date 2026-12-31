@@ -170,3 +170,62 @@ async def test_legacy_files_and_corrupt_snapshots_are_ignored(season):
     path.write_text("{")
     assert not await replay.load_replays(1, 1)
     assert not calls
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_ties_across_cutoffs_use_shared_ranks(season, reverse):
+    save, _, _, live = season
+    save(1)
+    snapshot, _ = (await replay.load_replays(1, 1))[1]
+    # Two leaders, 47 tied at third, then two tied at 50th. Only one
+    # of each tied group is selectable. A non-playing pick must miss.
+    template = snapshot["elements"][0]
+    snapshot["elements"] = [
+        dict(template, id=i, web_name=f"P{i}", status="a" if i in (49, 51, 52) else "i", form="9" if i == 49 else "1")
+        for i in range(1, 53)
+    ]
+    live["elements"] = [
+        {
+            "id": i,
+            "stats": {
+                "minutes": 90 if i < 52 else 0,
+                "total_points": 15 if i <= 2 else 8 if i <= 49 else 6 if i <= 51 else 0,
+            },
+        }
+        for i in range(1, 53)
+    ]
+    if reverse:
+        live["elements"].reverse()
+        snapshot["elements"].reverse()
+    save(1, elements=snapshot["elements"])
+    weekly = await evaluate_gw.evaluate_gameweek(1)
+    classic = (await backtest.run_backtest())["gameweek_results"][0]
+    full = backtest_full.backtest_differentials_gw(snapshot, snapshot["fixtures"], live, 1)
+    assert weekly["captain_name"] == "P49"
+    assert weekly["captain_rank"] == classic["our_pick_rank"] == 3
+    assert weekly["top3_hit"] and classic["in_top_3"]
+    assert weekly["diff_hits_top50"] == 2
+    assert {p["name"]: p["rank"] for p in full["picks"]} == {"P49": 3, "P51": 50, "P52": 52}
+    assert full["hit_rate_top50"] == 66.7
+    assert weekly["algo_version"] == captain.ALGORITHM_VERSION
+
+
+async def test_no_minutes_never_counts_as_hit_in_small_samples(season):
+    save, _, _, live = season
+    save(1)
+    live["elements"][0]["stats"] = {"minutes": 0, "total_points": 0}
+    weekly = await evaluate_gw.evaluate_gameweek(1)
+    assert not weekly["top10_hit"]
+    assert weekly["diff_hits_top50"] == 1
+
+
+def test_weight_diagnostics_use_paired_tie_aware_correlations():
+    players = [{"id": i, "team": 1, "form": str(i % 2)} for i in range(20)]
+    entries = [{"id": i, "stats": {"total_points": 1 - i % 2, "minutes": 90}} for i in range(21)]
+    data = {1: ({"elements": players, "fixtures": []}, {"elements": entries})}
+    for _ in range(2):
+        correlations = backtest.compute_feature_correlations(data)
+        assert correlations["form"] == pytest.approx(-1)
+        assert "ppg" not in correlations
+        assert backtest.suggest_weights({"form": 0.5})["ppg"] == captain.WEIGHTS["ppg"]
+        entries.reverse()

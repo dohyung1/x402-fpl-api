@@ -29,7 +29,7 @@ from app.algorithms import selectable  # noqa: E402
 from app.algorithms.captain import _build_fixture_map  # noqa: E402
 from app.algorithms.differentials import _differential_score  # noqa: E402
 from app.algorithms.transfers import _player_value_score  # noqa: E402
-from app.replay import load_replays  # noqa: E402
+from app.replay import load_replays, played_ranks  # noqa: E402
 
 
 def _build_actual_points_map(live_data: dict) -> dict[int, int]:
@@ -66,12 +66,8 @@ def backtest_differentials_gw(
     teams_by_id = {t["id"]: t for t in bootstrap["teams"]}
     fixture_map = _build_fixture_map(fixtures, gameweek, teams_by_id=teams_by_id)
     actual_pts = _build_actual_points_map(live_data)
-    actual_mins = _build_actual_minutes_map(live_data)
-
-    # Top 50 scorers (players who played)
-    played_pts = [(pid, pts) for pid, pts in actual_pts.items() if actual_mins.get(pid, 0) > 0]
-    played_pts.sort(key=lambda x: x[1], reverse=True)
-    top50_ids = {pid for pid, _ in played_pts[:50]}
+    ranks = played_ranks(live_data)
+    top50_ids = {pid for pid, rank in ranks.items() if rank <= 50}
 
     # Run differential algorithm
     scored = []
@@ -108,14 +104,7 @@ def backtest_differentials_gw(
         if pid in top50_ids:
             hits += 1
 
-        # Rank among all who played
-        rank = 1
-        for other_pid, _other_pts in played_pts:
-            if other_pid == pid:
-                break
-            rank += 1
-        else:
-            rank = len(played_pts)
+        rank = ranks.get(pid, len(ranks) + 1)
         total_rank += rank
 
         pick_details.append(

@@ -14,6 +14,7 @@ Usage:
 import argparse
 import asyncio
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -22,12 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.algorithms.captain import (  # noqa: E402
+    ALGORITHM_VERSION,
     POSITION_MAP,
     WEIGHTS,
     _build_fixture_map,
     rank_captains,
 )
-from app.replay import load_replays  # noqa: E402
+from app.replay import load_replays, played_ranks  # noqa: E402
 
 
 def actual_top_scorers(live_data: dict, bootstrap: dict, n: int = 20) -> list[dict]:
@@ -175,37 +177,18 @@ def compute_feature_correlations(
             factor_values["minutes_cert"].append((pid, min_cert))
             factor_values["playing_chance_max_penalty"].append((pid, 0.0))  # skip for correlation
 
-        # Rank actual points
-        actual_ranked = sorted(actual.items(), key=lambda x: x[1], reverse=True)
-        actual_rank = {pid: rank for rank, (pid, _) in enumerate(actual_ranked)}
-
-        # For each factor, compute rank correlation
+        # Spearman uses average ranks for ties. Pair only matching IDs and
+        # skip constant inputs, which provide no evidence to adjust a weight.
         for factor, values in factor_values.items():
-            if factor == "playing_chance_max_penalty":
+            if len(values) < 10:
                 continue
-            values_sorted = sorted(values, key=lambda x: x[1], reverse=True)
-            factor_rank = {pid: rank for rank, (pid, _) in enumerate(values_sorted)}
-
-            n = len(values)
-            if n < 10:
+            features = [value for _, value in values]
+            outcomes = [actual[pid] for pid, _ in values]
+            if len(set(features)) < 2 or len(set(outcomes)) < 2:
                 continue
+            factor_rank_diffs[factor].append(statistics.correlation(features, outcomes, method="ranked"))
 
-            # Spearman: 1 - 6*sum(d^2) / (n*(n^2-1))
-            d_sq_sum = sum((factor_rank[pid] - actual_rank.get(pid, n)) ** 2 for pid, _ in values)
-            rho = 1.0 - (6.0 * d_sq_sum) / (n * (n * n - 1))
-            factor_rank_diffs[factor].append(rho)
-
-    # Average correlation across gameweeks
-    correlations = {}
-    for factor, rhos in factor_rank_diffs.items():
-        if factor == "playing_chance_max_penalty":
-            continue
-        if rhos:
-            correlations[factor] = sum(rhos) / len(rhos)
-        else:
-            correlations[factor] = 0.0
-
-    return correlations
+    return {factor: statistics.mean(rhos) for factor, rhos in factor_rank_diffs.items() if rhos}
 
 
 def suggest_weights(correlations: dict[str, float]) -> dict[str, float]:
@@ -219,11 +202,10 @@ def suggest_weights(correlations: dict[str, float]) -> dict[str, float]:
         return dict(WEIGHTS)
 
     max_corr = max(vals)
-    min(vals) if min(vals) > 0 else 0
 
     suggested = {}
     for factor, current_weight in WEIGHTS.items():
-        if factor == "playing_chance_max_penalty":
+        if factor == "playing_chance_max_penalty" or factor not in correlations:
             suggested[factor] = current_weight
             continue
 
@@ -276,9 +258,8 @@ async def run_backtest(
         haaland_id = find_haaland_id(bootstrap)
 
         # Actual top scorers
-        top_actual = actual_top_scorers(live, bootstrap, n=50)
-        actual_ids_ranked = [p["id"] for p in top_actual]
-        {p["id"]: p["actual_points"] for p in top_actual}
+        ranks = played_ranks(live)
+        top_actual = actual_top_scorers(live, bootstrap, n=len(ranks))
 
         # Also build full actual points map for all players
         full_actual = {}
@@ -296,20 +277,10 @@ async def run_backtest(
         top_pick_actual_pts = full_actual.get(top_pick_id, 0)
         algo_total_points += top_pick_actual_pts
 
-        # Find rank of our top pick among all players
-        all_sorted = sorted(full_actual.items(), key=lambda x: x[1], reverse=True)
-        pick_rank = None
-        for rank, (pid, pts) in enumerate(all_sorted, 1):
-            if pid == top_pick_id:
-                pick_rank = rank
-                break
-        if pick_rank is None:
-            pick_rank = len(all_sorted)
-
-        # Check if in top N of actual scorers
-        is_top3 = top_pick_id in actual_ids_ranked[:3]
-        is_top5 = top_pick_id in actual_ids_ranked[:5]
-        is_top10 = top_pick_id in actual_ids_ranked[:10]
+        pick_rank = ranks.get(top_pick_id, len(ranks) + 1)
+        is_top3 = top_pick_id in ranks and pick_rank <= 3
+        is_top5 = top_pick_id in ranks and pick_rank <= 5
+        is_top10 = top_pick_id in ranks and pick_rank <= 10
 
         if is_top3:
             top1_in_top3 += 1
@@ -325,16 +296,9 @@ async def run_backtest(
         if haaland_id:
             haaland_pts = full_actual.get(haaland_id, 0)
             haaland_total_points += haaland_pts
-            for rank, (pid, pts) in enumerate(all_sorted, 1):
-                if pid == haaland_id:
-                    haaland_rank = rank
-                    break
-            if haaland_rank is not None:
-                haaland_total_rank += haaland_rank
-                haaland_counted += 1
-
-        # Top 3 actual scorers for display
-        ", ".join(f"{p['web_name']}({p['actual_points']}pts)" for p in top_actual[:3])
+            haaland_rank = ranks.get(haaland_id, len(ranks) + 1)
+            haaland_total_rank += haaland_rank
+            haaland_counted += 1
 
         gw_result = {
             "gameweek": gw,
@@ -346,7 +310,9 @@ async def run_backtest(
             "in_top_3": is_top3,
             "in_top_5": is_top5,
             "in_top_10": is_top10,
-            "actual_top_3": [{"name": p["web_name"], "points": p["actual_points"]} for p in top_actual[:3]],
+            "actual_top_3": [
+                {"name": p["web_name"], "points": p["actual_points"]} for p in top_actual if ranks[p["id"]] <= 3
+            ],
             "haaland_points": haaland_pts,
             "haaland_rank": haaland_rank,
             "all_algo_picks": [
@@ -391,6 +357,7 @@ async def run_backtest(
         "season": bootstrap["season"],
         "summary": summary,
         "gameweek_results": gw_results,
+        "algorithm_version": ALGORITHM_VERSION,
         "weights_used": dict(WEIGHTS),
     }
 
@@ -435,7 +402,7 @@ def _print_results_table(gw_results: list[dict], summary: dict) -> None:
 
     print(sep)
     print("CAPTAIN PICK BACKTEST RESULTS")
-    print(f"Algorithm v2 | Weights: {WEIGHTS}")
+    print(f"Algorithm v{ALGORITHM_VERSION} | Weights: {WEIGHTS}")
     print(sep)
     print(hdr)
     print(sep)
