@@ -29,7 +29,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dohyung1/x402-fpl-api"
+Homepage = "https://fplintelligence.pages.dev/"
+Documentation = "https://fplintelligence.pages.dev/setup"
 Repository = "https://github.com/dohyung1/x402-fpl-api"
 Issues = "https://github.com/dohyung1/x402-fpl-api/issues"
 
