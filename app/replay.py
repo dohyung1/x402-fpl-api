@@ -14,6 +14,20 @@ SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "data" / "snapshots"
 logger = logging.getLogger(__name__)
 
 
+def played_ranks(live: dict) -> dict[int, int]:
+    """Rank appearances by points (1, 2, 2, 4). Non-appearances cannot earn hits.
+
+    For averages, callers assign unplayed picks one place below the field.
+    """
+    played = [row for row in live["elements"] if row["stats"]["minutes"] > 0]
+    played.sort(key=lambda row: row["stats"]["total_points"], reverse=True)
+    by_points = {}
+    ranks = {}
+    for place, row in enumerate(played, 1):
+        ranks[row["id"]] = by_points.setdefault(row["stats"]["total_points"], place)
+    return ranks
+
+
 def _timestamp(value: str) -> datetime:
     stamp = datetime.fromisoformat(value)
     if stamp.tzinfo is None:

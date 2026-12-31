@@ -49,6 +49,8 @@ from app.fpl_client import get_bootstrap, get_fixtures, get_next_gameweek
 
 logger = logging.getLogger(__name__)
 
+ALGORITHM_VERSION = "3.0"
+
 # Default weights (v3.0) — tuned via backtest correlation analysis (GW1-29)
 DEFAULT_WEIGHTS = {
     "xg90": 1.07,  # backtest suggested (was 1.27)
@@ -552,7 +554,7 @@ async def get_captain_picks(gameweek: int | None = None, top_n: int = 5) -> dict
 
     return {
         "gameweek": gameweek,
-        "algorithm_version": "3.0",
+        "algorithm_version": ALGORITHM_VERSION,
         "most_captained": most_captained_info,
         "num_picks": len(picks),
         "picks": picks,

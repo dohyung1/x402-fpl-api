@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.32.3] - 2026-12-31
+
+- Give players on equal points the same replay rank across all three evaluation scripts. Include ties at hit thresholds and exclude players with no minutes from hits. Count missed appearances one place below the field in rank averages.
+- Use paired Spearman correlations with average ranks for ties. Preserve weights when evidence is missing or constant.
+- Report the captain algorithm version used for replay and the actual number of differential picks. Live scores and recommendation weights are unchanged.
+
 ## [0.32.2] - 2026-12-30
 
 - Separate published squads and captains from next-gameweek fixture advice in the rival tracker. Remove the incorrect automatic double-margin claim.
