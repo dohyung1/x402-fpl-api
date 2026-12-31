@@ -1,4 +1,4 @@
-# FPL Intelligence — MCP Server
+# FPL Intelligence — Fantasy Premier League MCP server
 
 [![PyPI version](https://img.shields.io/pypi/v/fpl-intelligence)](https://pypi.org/project/fpl-intelligence/)
 [![CI](https://github.com/dohyung1/x402-fpl-api/actions/workflows/ci.yml/badge.svg)](https://github.com/dohyung1/x402-fpl-api/actions/workflows/ci.yml)
@@ -7,7 +7,9 @@
 [![MCP](https://img.shields.io/badge/MCP-compatible-green.svg)](https://modelcontextprotocol.io)
 [![Downloads](https://img.shields.io/pypi/dw/fpl-intelligence)](https://pypistats.org/packages/fpl-intelligence)
 
-Compare Fantasy Premier League captain picks, transfers and chip timing using your squad, upcoming fixtures and mini-league rivals. Use the MCP server locally in Claude Desktop or another compatible client.
+[FPL Intelligence](https://fplintelligence.pages.dev/) is a free, read-only FPL MCP server for Claude Desktop and other compatible clients. Use your last published squad to compare captains, transfers and chip timing. No FPL password or API key is required.
+
+[Find your FPL team ID](https://fplintelligence.pages.dev/fpl-team-id) · [Compare Free Hit weeks](https://fplintelligence.pages.dev/free-hit) · [Analyze mini-league rivals](https://fplintelligence.pages.dev/mini-league)
 
 <!-- mcp-name: io.github.dohyung1/fpl-intelligence -->
 
@@ -17,7 +19,7 @@ Compare Fantasy Premier League captain picks, transfers and chip timing using yo
 
 ### Step 1 — Install
 
-Requires [Python 3.12+](https://www.python.org/downloads/).
+Requires [Python 3.12+](https://www.python.org/downloads/). For isolated installs, follow the [macOS and Windows setup guide](https://fplintelligence.pages.dev/setup).
 
 ```bash
 python3 -m pip install --upgrade fpl-intelligence
